@@ -747,10 +747,7 @@ impl KubernetesComputeDriver {
                             )));
                         }
                     };
-                if !is_namespace_owned_by_gateway(
-                    existing.metadata.labels.as_ref(),
-                    &self.config.gateway_id,
-                ) {
+                if !has_gateway_labels(existing.metadata.labels.as_ref(), &self.config.gateway_id) {
                     return Err(KubernetesDriverError::Precondition(format!(
                         "namespace {ns_name} exists but is not owned by this gateway"
                     )));
@@ -989,7 +986,7 @@ impl KubernetesComputeDriver {
             }
         };
 
-        if !is_namespace_owned_by_gateway(ns.metadata.labels.as_ref(), &self.config.gateway_id) {
+        if !has_gateway_labels(ns.metadata.labels.as_ref(), &self.config.gateway_id) {
             debug!(
                 namespace = %ns_name,
                 "namespace not owned by this gateway, skipping delete"
@@ -1941,9 +1938,14 @@ impl KubernetesComputeDriver {
                         if original != observed {
                             return Ok(false);
                         }
-                        // Allow one retry, within the same deadline, only when
-                        // a fresh version can replace the stale precondition.
+                        // GET by name does not apply the original LIST selector.
+                        // A label change can move the same UID to another gateway.
+                        let labels = current.metadata.labels.as_ref();
                         if can_retry
+                            && has_gateway_labels(labels, &self.config.gateway_id)
+                            && labels
+                                .and_then(|l| l.get(LABEL_SANDBOX_ID))
+                                .is_some_and(|id| id == sandbox_id)
                             && let (Some(old), Some(fresh)) = (
                                 &preconditions.resource_version,
                                 current.metadata.resource_version,
@@ -2198,10 +2200,7 @@ fn validate_kube_resource_name_length(workspace: &str, name: &str) -> Result<(),
     Ok(())
 }
 
-fn is_namespace_owned_by_gateway(
-    labels: Option<&BTreeMap<String, String>>,
-    gateway_id: &str,
-) -> bool {
+fn has_gateway_labels(labels: Option<&BTreeMap<String, String>>, gateway_id: &str) -> bool {
     labels
         .and_then(|l| l.get(LABEL_MANAGED_BY))
         .is_some_and(|v| v == LABEL_MANAGED_BY_VALUE)
@@ -5957,81 +5956,94 @@ mod tests {
     #[tokio::test]
     async fn sandbox_delete_checks_original_identity_after_conflict() {
         use serde_json::json;
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
 
-        for (status, observed_uid, observed_version, retry_status, expected) in [
-            (200, Some("original-uid"), "42", Some(200), Ok(true)),
-            (200, Some("original-uid"), "42", Some(409), Err(())),
-            (200, Some("original-uid"), "41", None, Err(())),
-            (200, Some("replacement-uid"), "42", None, Ok(false)),
-            (200, None, "42", None, Err(())),
-            (404, None, "", None, Ok(false)),
-            (500, None, "", None, Err(())),
-        ] {
-            let rechecks = Arc::new(AtomicUsize::new(0));
-            let api_rechecks = Arc::clone(&rechecks);
+        let sandbox = |uid: Option<&str>, version: &str| {
+            json!({
+                "apiVersion": "agents.x-k8s.io/v1beta1",
+                "kind": "Sandbox",
+                "metadata": {
+                    "name": "runner-example",
+                    "namespace": "default",
+                    "uid": uid,
+                    "resourceVersion": version,
+                    "labels": {
+                        (LABEL_MANAGED_BY): LABEL_MANAGED_BY_VALUE,
+                        (LABEL_GATEWAY_ID): crate::config::DEFAULT_GATEWAY_ID,
+                        (LABEL_SANDBOX_ID): "sandbox-id",
+                    }
+                }
+            })
+        };
+        let original = move |version| sandbox(Some("original-uid"), version);
+        let status = |code, reason| {
+            json!({
+                "apiVersion": "v1", "kind": "Status", "status": if code == 200 { "Success" } else { "Failure" },
+                "code": code, "reason": reason, "message": reason
+            })
+        };
+        let read = |object| (None, 200, object);
+        let conflict = |version| (Some(version), 409, status(409, "Conflict"));
+        let retry = || (Some("42"), 200, status(200, "Success"));
+        let mut cases = vec![
+            (vec![read(original("42")), retry()], Ok(true)),
+            (
+                vec![read(original("42")), conflict("42"), read(original("43"))],
+                Err(()),
+            ),
+            (
+                vec![
+                    read(original("42")),
+                    conflict("42"),
+                    read(sandbox(Some("replacement-uid"), "43")),
+                ],
+                Ok(false),
+            ),
+            (vec![read(original("41"))], Err(())),
+            (
+                vec![read(sandbox(Some("replacement-uid"), "42"))],
+                Ok(false),
+            ),
+            (vec![read(sandbox(None, "42"))], Err(())),
+            (vec![(None, 404, status(404, "NotFound"))], Ok(false)),
+            (vec![(None, 500, status(500, "InternalError"))], Err(())),
+        ];
+        for key in [LABEL_GATEWAY_ID, LABEL_SANDBOX_ID, LABEL_MANAGED_BY] {
+            let mut changed = original("42");
+            changed["metadata"]["labels"][key] = json!("other");
+            cases.push((vec![read(changed)], Err(())));
+        }
+
+        for (steps, expected) in cases {
+            // Script the requests after LIST. A version denotes a conditional
+            // DELETE, and None denotes a read-back of the named Sandbox.
+            let requests = Arc::new(Mutex::new(std::iter::once(conflict("41")).chain(steps)));
+            let api_requests = Arc::clone(&requests);
             let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
-                let api_rechecks = Arc::clone(&api_rechecks);
+                let api_requests = Arc::clone(&api_requests);
                 async move {
-                    let sandbox = |uid, version| {
-                        json!({
-                            "apiVersion": "agents.x-k8s.io/v1beta1",
-                            "kind": "Sandbox",
-                            "metadata": {
-                                "name": "runner-example",
-                                "namespace": "default",
-                                "uid": uid,
-                                "resourceVersion": version
-                            }
-                        })
-                    };
-                    let status_body = |code, reason| {
-                        json!({
-                            "apiVersion": "v1", "kind": "Status", "status": if code == 200 { "Success" } else { "Failure" },
-                            "code": code, "reason": reason, "message": reason
-                        })
-                    };
                     let (parts, body) = request.into_parts();
                     let path = parts.uri.path();
-                    let (code, body) = match (&parts.method, path.rsplit('/').next()) {
-                        (&http::Method::GET, Some("sandboxes")) => (
-                            200,
-                            json!({"metadata": {}, "items": [sandbox(Some("original-uid"), "41")]}),
-                        ),
-                        (&http::Method::DELETE, Some("runner-example")) => {
+                    let (code, body) = if path.ends_with("/sandboxes") {
+                        assert_eq!(parts.method, http::Method::GET);
+                        (200, json!({"metadata": {}, "items": [original("41")]}))
+                    } else {
+                        assert!(path.ends_with("/namespaces/default/sandboxes/runner-example"));
+                        let (version, code, response) = api_requests
+                            .lock()
+                            .unwrap()
+                            .next()
+                            .expect("unexpected Kubernetes request");
+                        if let Some(version) = version {
+                            assert_eq!(parts.method, http::Method::DELETE);
                             let body = body.collect_bytes().await.unwrap();
                             let params: serde_json::Value = serde_json::from_slice(&body).unwrap();
                             assert_eq!(params["preconditions"]["uid"], "original-uid");
-                            match api_rechecks.load(Ordering::Relaxed) {
-                                0 => {
-                                    assert_eq!(params["preconditions"]["resourceVersion"], "41");
-                                    (409, status_body(409, "Conflict"))
-                                }
-                                1 => {
-                                    assert_eq!(params["preconditions"]["resourceVersion"], "42");
-                                    match retry_status
-                                        .expect("deletion must not retry for this read-back")
-                                    {
-                                        200 => (200, status_body(200, "Success")),
-                                        _ => (409, status_body(409, "Conflict")),
-                                    }
-                                }
-                                _ => panic!("exceeded the bounded delete retry"),
-                            }
+                            assert_eq!(params["preconditions"]["resourceVersion"], version);
+                        } else {
+                            assert_eq!(parts.method, http::Method::GET);
                         }
-                        (&http::Method::GET, Some("runner-example")) => {
-                            let read = api_rechecks.fetch_add(1, Ordering::Relaxed);
-                            let body = match status {
-                                200 => sandbox(
-                                    observed_uid,
-                                    if read == 0 { observed_version } else { "43" },
-                                ),
-                                404 => status_body(404, "NotFound"),
-                                _ => status_body(500, "InternalError"),
-                            };
-                            (status, body)
-                        }
-                        _ => panic!("unexpected Kubernetes request: {parts:?}"),
+                        (code, response)
                     };
                     Ok::<_, std::io::Error>(
                         http::Response::builder()
@@ -6052,14 +6064,10 @@ mod tests {
             };
 
             let result = driver.delete_sandbox("sandbox-id").await;
-            assert_eq!(
-                result.map_err(|_| ()),
-                expected,
-                "read-back status {status}, UID {observed_uid:?}, version {observed_version}, retry response {retry_status:?}"
-            );
+            assert_eq!(result.map_err(|_| ()), expected);
             assert!(
-                rechecks.load(Ordering::Relaxed) > 0,
-                "a conflict requires a read-back"
+                requests.lock().unwrap().next().is_none(),
+                "missing Kubernetes request"
             );
         }
     }
@@ -9470,13 +9478,13 @@ mod tests {
             ),
             (LABEL_GATEWAY_ID.to_string(), "gw-1".to_string()),
         ]);
-        assert!(is_namespace_owned_by_gateway(Some(&labels), "gw-1"));
+        assert!(has_gateway_labels(Some(&labels), "gw-1"));
     }
 
     #[test]
     fn namespace_not_owned_missing_managed_by() {
         let labels = BTreeMap::from([(LABEL_GATEWAY_ID.to_string(), "gw-1".to_string())]);
-        assert!(!is_namespace_owned_by_gateway(Some(&labels), "gw-1"));
+        assert!(!has_gateway_labels(Some(&labels), "gw-1"));
     }
 
     #[test]
@@ -9488,12 +9496,12 @@ mod tests {
             ),
             (LABEL_GATEWAY_ID.to_string(), "gw-other".to_string()),
         ]);
-        assert!(!is_namespace_owned_by_gateway(Some(&labels), "gw-1"));
+        assert!(!has_gateway_labels(Some(&labels), "gw-1"));
     }
 
     #[test]
     fn namespace_not_owned_no_labels() {
-        assert!(!is_namespace_owned_by_gateway(None, "gw-1"));
+        assert!(!has_gateway_labels(None, "gw-1"));
     }
 
     #[test]
