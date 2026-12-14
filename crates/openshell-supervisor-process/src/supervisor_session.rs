@@ -698,16 +698,21 @@ async fn open_target(
         Some(relay_open::Target::IsolatedTerminal(target)) => {
             if !cfg!(target_os = "linux")
                 || expected_ssh_peer_pid.is_some()
-                || crate::unix_socket::is_abstract(ssh_socket_path)
+                    != crate::unix_socket::is_abstract(ssh_socket_path)
             {
-                return Err("isolated terminal requires a private colocated supervisor".into());
+                return Err("isolated terminal requires an authenticated supervisor socket".into());
             }
             if target.startup_data.len() > openshell_core::MAX_ISOLATED_TERMINAL_STARTUP_BYTES {
                 return Err("isolated terminal startup data is too large".into());
             }
             let path = crate::unix_socket::isolated_terminal_path(ssh_socket_path);
-            let mut stream = tokio::net::UnixStream::connect(path).await?;
-            if stream.peer_cred()?.uid() != 0 {
+            let runtime_path = crate::unix_socket::runtime_path(&path);
+            let mut stream = tokio::net::UnixStream::connect(runtime_path.as_ref()).await?;
+            let credentials = stream.peer_cred()?;
+            if let Some(expected_pid) = expected_ssh_peer_pid {
+                verify_ssh_peer_pid(&credentials, expected_pid)?;
+            }
+            if credentials.uid() != 0 {
                 return Err("isolated terminal socket peer must be root".into());
             }
             stream
@@ -720,18 +725,25 @@ async fn open_target(
             let runtime_path = crate::unix_socket::runtime_path(ssh_socket_path);
             let stream = tokio::net::UnixStream::connect(runtime_path.as_ref()).await?;
             if let Some(expected_pid) = expected_ssh_peer_pid {
-                let credentials = stream.peer_cred()?;
-                let actual_pid = credentials.pid().and_then(|pid| u32::try_from(pid).ok());
-                if actual_pid != Some(expected_pid) {
-                    return Err(format!(
-                        "SSH relay peer PID mismatch: expected {expected_pid}, got {actual_pid:?}"
-                    )
-                    .into());
-                }
+                verify_ssh_peer_pid(&stream.peer_cred()?, expected_pid)?;
             }
             Ok(Box::new(stream))
         }
     }
+}
+
+fn verify_ssh_peer_pid(
+    credentials: &tokio::net::unix::UCred,
+    expected_pid: u32,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let actual_pid = credentials.pid().and_then(|pid| u32::try_from(pid).ok());
+    if actual_pid != Some(expected_pid) {
+        return Err(format!(
+            "SSH relay peer PID mismatch: expected {expected_pid}, got {actual_pid:?}"
+        )
+        .into());
+    }
+    Ok(())
 }
 
 async fn open_tcp_target(
@@ -1145,7 +1157,53 @@ mod ocsf_event_tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn isolated_terminal_refuses_sidecar_relay() {
+    async fn isolated_terminal_sidecar_checks_credentials_before_writing_startup() {
+        let socket = std::path::PathBuf::from(format!("@openshell-test-{}", uuid::Uuid::new_v4()));
+        let isolated = crate::unix_socket::isolated_terminal_path(&socket);
+        let path = crate::unix_socket::runtime_path(&isolated);
+        let listener = tokio::net::UnixListener::bind(path.as_ref()).unwrap();
+        let relay = RelayOpen {
+            target: Some(relay_open::Target::IsolatedTerminal(
+                openshell_core::proto::IsolatedTerminalRelayTarget {
+                    startup_data: b"fixture-startup".to_vec(),
+                },
+            )),
+            ..Default::default()
+        };
+
+        let denied = open_target(&relay, &socket, None, Some(std::process::id() + 1)).await;
+        let Err(error) = denied else {
+            panic!("the wrong supervisor PID received startup data")
+        };
+        assert!(error.to_string().contains("peer PID mismatch"));
+        let (mut connection, _) = listener.accept().await.unwrap();
+        let mut contents = Vec::new();
+        connection.read_to_end(&mut contents).await.unwrap();
+        assert!(contents.is_empty());
+
+        let verified = open_target(&relay, &socket, None, Some(std::process::id())).await;
+        let (mut connection, _) = listener.accept().await.unwrap();
+        if nix::unistd::geteuid().is_root() {
+            let stream = verified.expect("expected the authenticated root supervisor");
+            assert_eq!(connection.read_u16().await.unwrap(), 15);
+            let mut body = [0; 15];
+            connection.read_exact(&mut body).await.unwrap();
+            assert_eq!(&body, b"fixture-startup");
+            drop(stream);
+        } else {
+            let Err(error) = verified else {
+                panic!("an unprivileged supervisor received startup data")
+            };
+            assert!(error.to_string().contains("socket peer must be root"));
+            contents.clear();
+            connection.read_to_end(&mut contents).await.unwrap();
+            assert!(contents.is_empty());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn isolated_terminal_requires_the_authenticated_socket_kind() {
         let relay = RelayOpen {
             target: Some(relay_open::Target::IsolatedTerminal(
                 openshell_core::proto::IsolatedTerminalRelayTarget {
@@ -1161,11 +1219,11 @@ mod ocsf_event_tests {
             let Err(error) =
                 open_target(&relay, std::path::Path::new(socket), None, expected_pid).await
             else {
-                panic!("isolated startup data must not be sent through a sidecar relay");
+                panic!("isolated startup data must not be sent through an unauthenticated relay");
             };
             assert_eq!(
                 error.to_string(),
-                "isolated terminal requires a private colocated supervisor"
+                "isolated terminal requires an authenticated supervisor socket"
             );
         }
     }

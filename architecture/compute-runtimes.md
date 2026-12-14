@@ -317,6 +317,13 @@ already unprivileged. Sidecar pods use a shared process namespace so the
 network sidecar can resolve workload process and binary identity through
 `/proc/<entrypoint-pid>`.
 
+A deployment can approve a digest-pinned agent image for isolated sidecar
+terminals. Eligible Pods using the exact image run a root process supervisor
+inside the agent container. It drops privileges before executing workload and
+terminal commands. Caller environment is installed only in workload commands.
+The separate network sidecar owns gateway authentication and egress. See
+[isolated interactive terminals](sandbox.md#isolated-interactive-terminals).
+
 ## Images
 
 The gateway image and Helm chart are built from this repository. Sandbox images

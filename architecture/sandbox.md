@@ -58,14 +58,16 @@ directory. The shell starts there without shared Bash profiles, provider
 credentials, or workload environment variables. It retains the sandbox's
 network and filesystem policy and requires Landlock enforcement. Existing
 workspace files remain subject to the sandbox policy and Unix permissions.
-This mode requires a privileged, colocated supervisor. Kubernetes sidecar
-deployments run the process supervisor as the sandbox user and reject isolated
-terminal requests. Ordinary interactive exec remains available through the
-sidecar relay.
+Combined mode uses a root-only Unix socket. An operator can approve one
+digest-pinned Kubernetes agent image to launch isolated terminals in
+binary-aware sidecar mode. Its process supervisor stays inside the agent
+container so the shell uses the same root filesystem. Workload and terminal
+children run under unprivileged identities. The network sidecar uses a separate
+abstract socket and checks the launcher UID and the PID from the authenticated
+control connection before sending startup data. The isolated listener checks
+the connecting root UID before consuming those bytes.
 
-The colocated supervisor accepts optional startup data over a root-only Unix
-socket and checks the connecting process UID before reading the startup data.
-It writes the data to a file owned by the isolated identity with mode
+The process supervisor writes the data to a file owned by the isolated identity with mode
 `0600`. The shell receives the file path in `OPENSHELL_TERMINAL_STARTUP_FILE`.
 
 The gateway opens a dedicated SSH subsystem for this mode. An incompatible

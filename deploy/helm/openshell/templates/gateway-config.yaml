@@ -208,6 +208,9 @@ data:
     [openshell.drivers.kubernetes.sidecar]
     proxy_uid                    = {{ .Values.supervisor.sidecar.proxyUid | default 1337 }}
     process_binary_aware_network_policy = {{ .Values.supervisor.sidecar.processBinaryAwareNetworkPolicy }}
+    {{- if .Values.supervisor.sidecar.isolatedTerminalImage }}
+    isolated_terminal_image = {{ .Values.supervisor.sidecar.isolatedTerminalImage | quote }}
+    {{- end }}
 
     {{- if not $credentialDrivers }}
 

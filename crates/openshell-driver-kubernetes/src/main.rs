@@ -136,6 +136,14 @@ struct Args {
     )]
     sidecar_process_binary_aware_network_policy: bool,
 
+    /// Digest-pinned agent image allowed to host the sidecar terminal launcher.
+    #[arg(
+        long,
+        env = "OPENSHELL_K8S_SIDECAR_ISOLATED_TERMINAL_IMAGE",
+        default_value = ""
+    )]
+    sidecar_isolated_terminal_image: String,
+
     /// Corporate HTTP forward proxy for policy-approved TLS CONNECT egress.
     #[arg(long, env = "OPENSHELL_UPSTREAM_PROXY")]
     https_proxy: Option<String>,
@@ -256,6 +264,7 @@ async fn main() -> Result<()> {
                 proxy_uid: args.sidecar_proxy_uid,
                 process_binary_aware_network_policy: args
                     .sidecar_process_binary_aware_network_policy,
+                isolated_terminal_image: args.sidecar_isolated_terminal_image,
             },
             https_proxy: args.https_proxy,
             no_proxy: args.no_proxy,

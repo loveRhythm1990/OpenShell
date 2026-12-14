@@ -488,6 +488,15 @@ The shared state directory should preserve `sandbox_gid` inheritance
 `@openshell-sidecar-ssh`; the network sidecar verifies its peer PID before
 bridging gateway relay requests. No `ssh.sock` file should appear in the shared
 state directory.
+
+If ordinary SSH works and isolated terminal requests fail, compare the
+digest-pinned `supervisor.sidecar.isolatedTerminalImage` with the agent image in
+the Sandbox Pod template. Eligible Pods have
+`OPENSHELL_SUPERVISOR_TOPOLOGY=sidecar-isolated-terminal` and a separate
+isolated terminal socket. Check the agent and network supervisor logs for
+launcher, peer authentication, or Landlock errors. The gateway setting is
+evaluated when the Sandbox Pod template is created.
+
 Inspect all three when sandbox registration or egress enforcement fails:
 
 ```bash

@@ -224,6 +224,15 @@ tests:
           path: data["gateway.toml"]
           pattern: '(?ms)\[openshell\.drivers\.kubernetes\.sidecar\].*?process_binary_aware_network_policy\s*=\s*false'
 
+  - it: renders the operator-approved image for isolated sidecar terminals
+    template: templates/gateway-config.yaml
+    set:
+      supervisor.sidecar.isolatedTerminalImage: registry.example/runner@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+    asserts:
+      - matchRegex:
+          path: data["gateway.toml"]
+          pattern: '(?ms)\[openshell\.drivers\.kubernetes\.sidecar\].*?isolated_terminal_image\s*=\s*"registry\.example/runner@sha256:[a-f0-9]{64}"'
+
   - it: configures managed SSH isolation with the gateway peer
     template: templates/gateway-config.yaml
     asserts:

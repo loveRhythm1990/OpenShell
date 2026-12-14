@@ -143,25 +143,35 @@ pub async fn run_ssh_server(
         }
     };
 
-    // Privileged colocated supervisors can authenticate relay traffic through
-    // a second, root-only socket. Shared sidecar sockets use a different trust model.
-    let isolated_listener = if cfg!(target_os = "linux")
-        && enforcement_mode.uses_privileged_process_setup()
-        && !shared_socket
-        && !crate::unix_socket::is_abstract(&listen_path)
-        && nix::unistd::geteuid().is_root()
-    {
-        let path = crate::unix_socket::isolated_terminal_path(&listen_path);
-        match ssh_server_init(&path, &None, enforcement_mode, false) {
-            Ok((listener, _, _)) => Some(listener),
-            Err(err) => {
-                warn!(error = %err, "isolated terminal socket unavailable");
-                None
-            }
+    // The isolated listener is separate from regular SSH. Combined mode uses
+    // a protected filesystem socket. A privileged sidecar process uses a
+    // separate abstract socket with kernel peer authentication.
+    let isolated_socket_kind = match enforcement_mode {
+        ProcessEnforcementMode::Full => {
+            !shared_socket && !crate::unix_socket::is_abstract(&listen_path)
         }
-    } else {
-        None
+        ProcessEnforcementMode::PrivilegedSidecar => {
+            shared_socket && crate::unix_socket::is_abstract(&listen_path)
+        }
+        ProcessEnforcementMode::NetworkOnly => false,
     };
+    let isolated_listener =
+        if cfg!(target_os = "linux") && isolated_socket_kind && nix::unistd::geteuid().is_root() {
+            let path = crate::unix_socket::isolated_terminal_path(&listen_path);
+            match ssh_server_init(&path, &None, enforcement_mode, false) {
+                Ok((listener, _, _)) => Some(listener),
+                Err(err) if enforcement_mode == ProcessEnforcementMode::PrivilegedSidecar => {
+                    let _ = ready_tx.send(Err(err));
+                    return Ok(());
+                }
+                Err(err) => {
+                    warn!(error = %err, "isolated terminal socket unavailable");
+                    None
+                }
+            }
+        } else {
+            None
+        };
     let _ = ready_tx.send(Ok(()));
 
     loop {
@@ -212,6 +222,21 @@ pub async fn run_ssh_server(
     }
 }
 
+fn validate_ssh_socket_peer(
+    stream: &tokio::net::UnixStream,
+    isolated: bool,
+    enforcement_mode: ProcessEnforcementMode,
+) -> Result<()> {
+    if (isolated || enforcement_mode == ProcessEnforcementMode::PrivilegedSidecar)
+        && stream.peer_cred().into_diagnostic()?.uid() != 0
+    {
+        return Err(miette::miette!(
+            "privileged terminal relay peer must be root"
+        ));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_connection(
     mut stream: tokio::net::UnixStream,
@@ -227,13 +252,10 @@ async fn handle_connection(
     resolved_identity: ResolvedProcessIdentity,
     enforcement_mode: ProcessEnforcementMode,
 ) -> Result<()> {
-    // The isolated socket carries startup credentials before the SSH handshake.
-    // Check both its filesystem permissions and the connecting process identity.
-    if isolated && stream.peer_cred().into_diagnostic()?.uid() != 0 {
-        return Err(miette::miette!(
-            "isolated terminal socket peer must be root"
-        ));
-    }
+    // Both socket targets on a privileged sidecar leaf are reserved for the
+    // root network relay. An isolated shell must not open the ordinary SSH
+    // socket and obtain a second shell under the workload identity.
+    validate_ssh_socket_peer(&stream, isolated, enforcement_mode)?;
     ocsf_emit!(
         SshActivityBuilder::new(openshell_ocsf::ctx::ctx())
             .activity(ActivityId::Open)
@@ -1537,6 +1559,26 @@ fn is_loopback_host(host: &str) -> bool {
 mod tests {
     use super::*;
     use std::process::Stdio;
+
+    #[tokio::test]
+    async fn sidecar_ordinary_and_isolated_sockets_require_the_root_relay() {
+        let (server, _peer) = tokio::net::UnixStream::pair().unwrap();
+        let root_peer = nix::unistd::geteuid().is_root();
+        for isolated in [false, true] {
+            assert_eq!(
+                validate_ssh_socket_peer(
+                    &server,
+                    isolated,
+                    ProcessEnforcementMode::PrivilegedSidecar
+                )
+                .is_ok(),
+                root_peer
+            );
+        }
+        assert!(
+            validate_ssh_socket_peer(&server, false, ProcessEnforcementMode::NetworkOnly).is_ok()
+        );
+    }
 
     #[test]
     fn direct_ssh_sessions_remove_image_and_provider_proxy_routing() {

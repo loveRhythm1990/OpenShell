@@ -40,6 +40,9 @@ pub enum ProcessEnforcementMode {
     /// that require root or extra Linux capabilities. Kubernetes sidecar mode
     /// uses this when network policy is enforced by the network sidecar.
     NetworkOnly,
+    /// A trusted agent container launches unprivileged workload and terminal
+    /// processes while its separate network supervisor retains egress enforcement.
+    PrivilegedSidecar,
 }
 
 /// Numeric identity components resolved once from driver-owned metadata.
@@ -113,12 +116,15 @@ impl ResolvedWorkspace {
 impl ProcessEnforcementMode {
     #[must_use]
     pub const fn uses_privileged_process_setup(self) -> bool {
-        matches!(self, Self::Full)
+        matches!(self, Self::Full | Self::PrivilegedSidecar)
     }
 
     #[must_use]
     pub const fn enforces_child_sandbox(self) -> bool {
-        matches!(self, Self::Full | Self::NetworkOnly)
+        matches!(
+            self,
+            Self::Full | Self::NetworkOnly | Self::PrivilegedSidecar
+        )
     }
 }
 
@@ -640,6 +646,16 @@ impl ProcessHandle {
         // supervisor credentials from its inherited environment.
         strip_supervisor_only_env(&mut cmd);
 
+        if enforcement_mode == ProcessEnforcementMode::PrivilegedSidecar {
+            let name = openshell_core::sandbox_env::USER_ENVIRONMENT;
+            if let Ok(value) = std::env::var(name) {
+                let workload_env: HashMap<String, String> = serde_json::from_str(&value)
+                    .map_err(|_| miette::miette!("invalid sidecar workload environment"))?;
+                inject_provider_env(&mut cmd, &workload_env);
+            }
+            cmd.env_remove(name);
+            cmd.env_remove(openshell_core::sandbox_env::SUPERVISOR_TOPOLOGY);
+        }
         inject_provider_env(&mut cmd, provider_env);
 
         if let Some(dir) = workspace.root() {

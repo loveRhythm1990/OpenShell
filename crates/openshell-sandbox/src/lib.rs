@@ -137,6 +137,15 @@ pub async fn run_sandbox(
     let process_enforcement_mode = process_enforcement_mode();
     let process_uses_sidecar_control =
         process_enabled && !network_enabled && sidecar_network_enforcement;
+    #[cfg(unix)]
+    if process_enabled
+        && process_enforcement_mode == ProcessEnforcementMode::PrivilegedSidecar
+        && (!process_uses_sidecar_control || !nix::unistd::geteuid().is_root())
+    {
+        return Err(miette::miette!(
+            "isolated terminal launcher requires the privileged sidecar process role"
+        ));
+    }
     let mut process_control_connection = None;
     let sidecar_bootstrap = if process_uses_sidecar_control {
         let socket = sidecar_control_socket().ok_or_else(|| {
@@ -213,6 +222,16 @@ pub async fn run_sandbox(
     #[cfg(unix)]
     let (resolved_process_identity, workspace) = {
         let driver_identity = openshell_supervisor_process::identity::DriverIdentity::from_env()?;
+        if process_enforcement_mode == ProcessEnforcementMode::PrivilegedSidecar
+            && !matches!(
+                &driver_identity,
+                openshell_supervisor_process::identity::DriverIdentity::Resolved { .. }
+            )
+        {
+            return Err(miette::miette!(
+                "isolated terminal launcher requires the resolved sandbox UID and GID"
+            ));
+        }
         let use_workdir_as_home = matches!(
             &driver_identity,
             openshell_supervisor_process::identity::DriverIdentity::OciUser { .. }
@@ -876,6 +895,9 @@ fn process_enforcement_mode() -> ProcessEnforcementMode {
         .as_deref()
     {
         Some("sidecar") => ProcessEnforcementMode::NetworkOnly,
+        Some(openshell_core::sandbox_env::SIDECAR_ISOLATED_TERMINAL_TOPOLOGY) => {
+            ProcessEnforcementMode::PrivilegedSidecar
+        }
         _ => ProcessEnforcementMode::Full,
     }
 }
@@ -899,7 +921,11 @@ fn sidecar_expected_peer() -> Result<sidecar_control::ExpectedPeer> {
     }
 
     Ok(sidecar_control::ExpectedPeer {
-        uid: required_numeric_env(openshell_core::sandbox_env::SANDBOX_UID)?,
+        uid: if process_enforcement_mode() == ProcessEnforcementMode::PrivilegedSidecar {
+            0
+        } else {
+            required_numeric_env(openshell_core::sandbox_env::SANDBOX_UID)?
+        },
         gid: required_numeric_env(openshell_core::sandbox_env::SANDBOX_GID)?,
     })
 }
