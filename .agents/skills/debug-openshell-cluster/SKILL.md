@@ -491,7 +491,8 @@ state directory.
 
 If ordinary SSH works and isolated terminal requests fail, compare the
 digest-pinned `supervisor.sidecar.isolatedTerminalImage` with the agent image in
-the Sandbox Pod template. Eligible Pods have
+the Sandbox Pod template. Check for caller annotations beyond the MOI
+compute binding, resource, and lifecycle instance IDs. Eligible Pods have
 `OPENSHELL_SUPERVISOR_TOPOLOGY=sidecar-isolated-terminal` and a separate
 isolated terminal socket. Check the agent and network supervisor logs for
 launcher, peer authentication, or Landlock errors. The gateway setting is

@@ -555,7 +555,9 @@ process_binary_aware_network_policy = true
 `supervisor.sidecar.isolatedTerminalImage` to opt in. Use an operator-trusted
 image pinned to its digest. The driver enables the launcher for the exact
 image in binary-aware sidecar Pods that use the default Kubernetes runtime and
-workspace storage, without custom Pod annotations, GPU, or Pod user namespaces.
+workspace storage, without GPU or Pod user namespaces. The only supported
+caller annotations are MOI compute accounting metadata under `moi.matrixorigin.cn/`:
+`compute-binding-id`, `compute-resource-id`, and `lifecycle-instance-id`.
 The launcher drops privileges before executing workload or terminal commands.
 The terminal uses the agent container's root filesystem under its own UID and
 the sandbox policy. This setting applies when the driver creates a Sandbox

@@ -4038,7 +4038,16 @@ fn sandbox_template_to_k8s_with_validated_config(
             _ => None,
         })
         .unwrap_or_default();
-    let has_custom_annotations = !pod_annotations.is_empty();
+    // MOI records compute accounting on the Pod. Keep these metadata keys
+    // intact and exclude all other caller annotations from launcher eligibility.
+    let has_custom_annotations = pod_annotations.keys().any(|key| {
+        !matches!(
+            key.as_str(),
+            "moi.matrixorigin.cn/compute-binding-id"
+                | "moi.matrixorigin.cn/compute-resource-id"
+                | "moi.matrixorigin.cn/lifecycle-instance-id"
+        )
+    });
     if !params.sandbox_id.is_empty() {
         pod_annotations.insert(
             "openshell.io/sandbox-id".to_string(),
@@ -7375,6 +7384,49 @@ mod tests {
         assert_eq!(
             relaxed["spec"]["containers"][0]["securityContext"]["runAsUser"],
             1000
+        );
+    }
+
+    #[test]
+    fn sidecar_terminal_accepts_moi_binding_metadata_but_rejects_custom_annotations() {
+        use std::collections::HashMap;
+
+        let image = "registry.example/runner@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let params = SandboxPodParams {
+            topology: SupervisorTopology::Sidecar,
+            isolated_terminal_image: image,
+            ..SandboxPodParams::default()
+        };
+        let render = |annotations: &serde_json::Value| {
+            let template = SandboxTemplate {
+                image: image.to_owned(),
+                platform_config: Some(json_struct(serde_json::json!({"annotations": annotations}))),
+                ..Default::default()
+            };
+            sandbox_template_to_k8s(&template, false, &HashMap::new(), true, &params)
+        };
+        let mut annotations = serde_json::json!({
+            "moi.matrixorigin.cn/compute-binding-id": "sandbox/sbx-example",
+            "moi.matrixorigin.cn/compute-resource-id": "resource",
+            "moi.matrixorigin.cn/lifecycle-instance-id": "instance"
+        });
+        let pod = render(&annotations);
+        assert_eq!(pod["metadata"]["annotations"], annotations);
+        assert_eq!(
+            rendered_env(
+                &pod["spec"]["containers"][0],
+                openshell_core::sandbox_env::SUPERVISOR_TOPOLOGY
+            ),
+            Some(openshell_core::sandbox_env::SIDECAR_ISOLATED_TERMINAL_TOPOLOGY)
+        );
+        annotations["moi.matrixorigin.cn/custom"] = serde_json::json!("example");
+        let pod = render(&annotations);
+        assert_eq!(
+            rendered_env(
+                &pod["spec"]["containers"][0],
+                openshell_core::sandbox_env::SUPERVISOR_TOPOLOGY
+            ),
+            Some("sidecar")
         );
     }
 
