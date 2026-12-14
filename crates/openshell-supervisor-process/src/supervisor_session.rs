@@ -1142,4 +1142,31 @@ mod ocsf_event_tests {
         assert!(err.to_string().contains("peer PID mismatch"));
         accept_task.await.unwrap();
     }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn isolated_terminal_refuses_sidecar_relay() {
+        let relay = RelayOpen {
+            target: Some(relay_open::Target::IsolatedTerminal(
+                openshell_core::proto::IsolatedTerminalRelayTarget {
+                    startup_data: b"test-only".to_vec(),
+                },
+            )),
+            ..Default::default()
+        };
+        for (socket, expected_pid) in [
+            ("@openshell-test", None),
+            ("/nonexistent/openshell-test.sock", Some(std::process::id())),
+        ] {
+            let Err(error) =
+                open_target(&relay, std::path::Path::new(socket), None, expected_pid).await
+            else {
+                panic!("isolated startup data must not be sent through a sidecar relay");
+            };
+            assert_eq!(
+                error.to_string(),
+                "isolated terminal requires a private colocated supervisor"
+            );
+        }
+    }
 }

@@ -58,8 +58,14 @@ directory. The shell starts there without shared Bash profiles, provider
 credentials, or workload environment variables. It retains the sandbox's
 network and filesystem policy and requires Landlock enforcement. Existing
 workspace files remain subject to the sandbox policy and Unix permissions.
+This mode requires a privileged, colocated supervisor. Kubernetes sidecar
+deployments run the process supervisor as the sandbox user and reject isolated
+terminal requests. Ordinary interactive exec remains available through the
+sidecar relay.
+
 The colocated supervisor accepts optional startup data over a root-only Unix
-socket. It writes the data to a file owned by the isolated identity with mode
+socket and checks the connecting process UID before reading the startup data.
+It writes the data to a file owned by the isolated identity with mode
 `0600`. The shell receives the file path in `OPENSHELL_TERMINAL_STARTUP_FILE`.
 
 The gateway opens a dedicated SSH subsystem for this mode. An incompatible

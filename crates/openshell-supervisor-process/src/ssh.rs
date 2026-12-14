@@ -227,9 +227,13 @@ async fn handle_connection(
     resolved_identity: ResolvedProcessIdentity,
     enforcement_mode: ProcessEnforcementMode,
 ) -> Result<()> {
-    // Access is gated by the Unix-socket filesystem permissions (root-only),
-    // not by an application-level preface. The supervisor bridges the
-    // gateway's RelayStream directly into this socket.
+    // The isolated socket carries startup credentials before the SSH handshake.
+    // Check both its filesystem permissions and the connecting process identity.
+    if isolated && stream.peer_cred().into_diagnostic()?.uid() != 0 {
+        return Err(miette::miette!(
+            "isolated terminal socket peer must be root"
+        ));
+    }
     ocsf_emit!(
         SshActivityBuilder::new(openshell_ocsf::ctx::ctx())
             .activity(ActivityId::Open)
