@@ -27,7 +27,7 @@ use crate::sandbox_index::SandboxIndex;
 use crate::sandbox_watch::SandboxWatchBus;
 use crate::supervisor_session::SupervisorSessionRegistry;
 use crate::tracing_bus::TracingLogBus;
-use futures::{Stream, StreamExt};
+use futures::{Stream, StreamExt, TryStreamExt};
 #[cfg(unix)]
 use hyper_util::rt::TokioIo;
 use openshell_core::ComputeDriverKind;
@@ -161,6 +161,18 @@ pub fn is_moi_managed_runner(sandbox: &Sandbox) -> bool {
                 .get("moi.sandbox/pool")
                 .is_none_or(|value| value != "true")
     })
+}
+
+fn needs_managed_resume_check(sandbox: &Sandbox) -> bool {
+    sandbox.phase() == SandboxPhase::Stopped as i32
+        && is_moi_managed_runner(sandbox)
+        && prepared_stop_epoch(sandbox) == Some(sandbox_stop_epoch(sandbox))
+        && sandbox.status.as_ref().is_some_and(|status| {
+            status
+                .conditions
+                .iter()
+                .any(|c| c.r#type == "Suspended" && c.status == "True")
+        })
 }
 
 fn prepared_stop_epoch(sandbox: &Sandbox) -> Option<u64> {
@@ -1061,6 +1073,22 @@ impl ComputeRuntime {
                     metadata.resource_version = result.resource_version;
                 }
                 Ok(sandbox)
+            }
+            Err(status)
+                if self.driver_kind() == Some(ComputeDriverKind::Kubernetes)
+                    && matches!(status.code(), Code::Unavailable | Code::DeadlineExceeded) =>
+            {
+                // The Kubernetes create may already have committed. Keep the
+                // record required for readback and supervisor authentication.
+                // Reconciliation prunes it after the grace period if the
+                // driver confirms no workload exists.
+                warn!(
+                    sandbox_id,
+                    code = ?status.code(),
+                    "Kubernetes sandbox create outcome is unknown; retaining gateway record"
+                );
+                self.sandbox_watch_bus.notify(&sandbox_id);
+                Err(status)
             }
             Err(status) if status.code() == Code::AlreadyExists => {
                 let _ = self
@@ -2285,7 +2313,28 @@ impl ComputeRuntime {
         Ok(())
     }
 
+    fn sandbox_records(
+        &self,
+        page_size: u32,
+    ) -> impl Stream<Item = Result<ObjectRecord, String>> + '_ {
+        futures::stream::try_unfold(String::new(), move |cursor| async move {
+            let page = self
+                .store
+                .list_by_type_after_id(Sandbox::object_type(), page_size, &cursor)
+                .await
+                .map_err(|err| err.to_string())?;
+            Ok::<_, String>(
+                page.last()
+                    .map(|row| row.id.clone())
+                    .map(|next| (page, next)),
+            )
+        })
+        .map_ok(|page| futures::stream::iter(page.into_iter().map(Ok)))
+        .try_flatten()
+    }
+
     /// Start sandboxes whose store records say they should be running.
+    ///
     /// Drivers that do not auto-restart compute resources across gateway
     /// restarts (currently only Docker) implement `StartupSandboxStarter`. For
     /// each sandbox in the store whose phase is not `Deleting` or
@@ -2302,17 +2351,13 @@ impl ComputeRuntime {
             return Ok(());
         };
 
-        let records = self
-            .store
-            .list_by_type(Sandbox::object_type(), 1000, 0)
-            .await
-            .map_err(|e| e.to_string())?;
+        let mut records = std::pin::pin!(self.sandbox_records(1000));
 
         let mut started = 0usize;
         let mut missing = 0usize;
         let mut failed = 0usize;
 
-        for record in records {
+        while let Some(record) = records.try_next().await? {
             let sandbox = match Sandbox::decode(record.payload.as_slice()) {
                 Ok(sandbox) => sandbox,
                 Err(err) => {
@@ -2387,14 +2432,36 @@ impl ComputeRuntime {
         Ok(())
     }
 
-    async fn recover_persisted_lifecycle_transitions(&self) -> Result<(), String> {
-        let records = self
-            .store
-            .list_by_type(Sandbox::object_type(), 1000, 0)
+    async fn recover_running_managed_sandbox(
+        &self,
+        sandbox: &Sandbox,
+        live: &DriverSandbox,
+    ) -> Result<bool, String> {
+        if live.id != sandbox.object_id()
+            || live.name != sandbox.object_name()
+            || derive_phase(live.status.as_ref()) != SandboxPhase::Ready
+        {
+            return Ok(false);
+        }
+        let recovered = self
+            .write_lifecycle_phase(
+                sandbox,
+                SandboxPhase::Starting,
+                "Starting",
+                "Waiting for the running supervisor to reconnect",
+                false,
+            )
             .await
-            .map_err(|e| e.to_string())?;
-        for record in records {
-            let sandbox = match Sandbox::decode(record.payload.as_slice()) {
+            .map_err(|err| err.to_string())?;
+        self.sandbox_index.update_from_sandbox(&recovered);
+        self.sandbox_watch_bus.notify(recovered.object_id());
+        Ok(true)
+    }
+
+    async fn recover_persisted_lifecycle_transitions(&self) -> Result<(), String> {
+        let mut records = std::pin::pin!(self.sandbox_records(1000));
+        while let Some(record) = records.try_next().await? {
+            let sandbox = match crate::persistence::decode_record::<Sandbox>(record) {
                 Ok(sandbox) => sandbox,
                 Err(err) => {
                     warn!(error = %err, "Failed to decode sandbox during lifecycle recovery");
@@ -2408,33 +2475,19 @@ impl ComputeRuntime {
                     // resume by forwarding Suspended=True from the previous generation.
                     // Re-read the backend before watchers start. A watch event alone
                     // must never wake a deliberately stopped runner.
-                    if is_moi_managed_runner(&sandbox)
-                        && prepared_stop_epoch(&sandbox) == Some(sandbox_stop_epoch(&sandbox))
-                        && sandbox.status.as_ref().is_some_and(|status| {
-                            status
-                                .conditions
-                                .iter()
-                                .any(|c| c.r#type == "Suspended" && c.status == "True")
-                        })
+                    if needs_managed_resume_check(&sandbox)
                         && let Ok(Some(live)) = self
                             .get_driver_sandbox(sandbox.object_id(), sandbox.object_name())
                             .await
-                        && live.id == sandbox.object_id()
-                        && derive_phase(live.status.as_ref()) == SandboxPhase::Ready
                     {
-                        if let Err(err) = self
-                            .write_lifecycle_phase(
-                                &sandbox,
-                                SandboxPhase::Starting,
-                                "Starting",
-                                "Waiting for the running supervisor to reconnect",
-                                false,
-                            )
-                            .await
-                        {
-                            warn!(sandbox_id = %sandbox.object_id(), error = %err, "Failed to reconcile the running managed sandbox at startup");
+                        match self.recover_running_managed_sandbox(&sandbox, &live).await {
+                            Ok(true) => continue,
+                            Err(err) => {
+                                warn!(sandbox_id = %sandbox.object_id(), error = %err, "Failed to reconcile the running managed sandbox at startup");
+                                continue;
+                            }
+                            Ok(false) => {}
                         }
-                        continue;
                     }
                     if let Err(err) = self.cleanup_stopped_sandbox_sessions(&sandbox).await {
                         warn!(sandbox_id = %sandbox.object_id(), error = %err, "Failed to complete recovered sandbox session cleanup");
@@ -2755,17 +2808,15 @@ impl ComputeRuntime {
                 .inspect_err(|_| crate::otel_tracing::mark_error(&tracing::Span::current()))?;
         }
 
-        let records = self
-            .store
-            .list_by_type(Sandbox::object_type(), 500, 0)
-            .await
-            .map_err(|e| e.to_string())
-            .inspect_err(|_| crate::otel_tracing::mark_error(&tracing::Span::current()))?;
-        tracing::Span::current().record("store_count", records.len());
-
+        let mut records = std::pin::pin!(self.sandbox_records(500));
+        let mut store_count = 0_u64;
         let grace_ms = grace_period.as_millis().try_into().unwrap_or(i64::MAX);
-
-        for record in records {
+        while let Some(record) = records
+            .try_next()
+            .await
+            .inspect_err(|_| crate::otel_tracing::mark_error(&tracing::Span::current()))?
+        {
+            store_count += 1;
             let sandbox = match Sandbox::decode(record.payload.as_slice()) {
                 Ok(sandbox) => sandbox,
                 Err(err) => {
@@ -2783,6 +2834,7 @@ impl ComputeRuntime {
                 .inspect_err(|_| crate::otel_tracing::mark_error(&tracing::Span::current()))?;
         }
 
+        tracing::Span::current().record("store_count", store_count);
         Ok(())
     }
 
@@ -2858,13 +2910,15 @@ impl ComputeRuntime {
             .get(Sandbox::object_type(), &incoming.id)
             .await
             .map_err(|e| e.to_string())?;
-        self.apply_sandbox_update_locked(incoming, existing).await
+        self.apply_sandbox_update_locked(incoming, existing, false)
+            .await
     }
 
     async fn apply_sandbox_update_locked(
         &self,
         incoming: DriverSandbox,
         existing_record: Option<ObjectRecord>,
+        confirmed_by_get: bool,
     ) -> Result<(), String> {
         let Some(existing_record) = existing_record else {
             // The gateway store is authoritative. API creation persists the
@@ -2877,7 +2931,18 @@ impl ComputeRuntime {
             );
             return Ok(());
         };
-        let existing = decode_sandbox_record(&existing_record)?;
+        let version = existing_record.resource_version;
+        let existing = crate::persistence::decode_record::<Sandbox>(existing_record)
+            .map_err(|err| err.to_string())?;
+        // Preserve evidence of a misreported stop until reconciliation checks
+        // the current backend state. Watch events may arrive out of order.
+        if needs_managed_resume_check(&existing) {
+            if confirmed_by_get {
+                self.recover_running_managed_sandbox(&existing, &incoming)
+                    .await?;
+            }
+            return Ok(());
+        }
 
         if SandboxPhase::try_from(existing.phase()).unwrap_or(SandboxPhase::Unknown)
             == SandboxPhase::Deleting
@@ -2889,7 +2954,7 @@ impl ComputeRuntime {
 
         let existing_phase =
             SandboxPhase::try_from(existing.phase()).unwrap_or(SandboxPhase::Unknown);
-        self.update_sandbox_record(incoming, existing_record.resource_version, existing_phase)
+        self.update_sandbox_record(incoming, version, existing_phase)
             .await
     }
 
@@ -3212,7 +3277,7 @@ impl ComputeRuntime {
             return Ok(());
         }
 
-        self.apply_sandbox_update_locked(current, Some(existing))
+        self.apply_sandbox_update_locked(current, Some(existing), true)
             .await
     }
 
@@ -3271,7 +3336,7 @@ impl ComputeRuntime {
 
         if let Some(current) = current {
             return self
-                .apply_sandbox_update_locked(current, Some(current_record))
+                .apply_sandbox_update_locked(current, Some(current_record), true)
                 .await;
         }
 
@@ -3983,6 +4048,16 @@ fn derive_phase(status: Option<&DriverSandboxStatus>) -> SandboxPhase {
             return SandboxPhase::Stopped;
         }
 
+        // Agent Sandbox reports a failed Pod separately from the transient
+        // Ready=False condition. The terminal result takes precedence.
+        if status.conditions.iter().any(|condition| {
+            condition.r#type == "Finished"
+                && condition.status.eq_ignore_ascii_case("true")
+                && condition.reason == "PodFailed"
+        }) {
+            return SandboxPhase::Error;
+        }
+
         for condition in &status.conditions {
             if condition.r#type == "Ready" {
                 return if condition.status.eq_ignore_ascii_case("true") {
@@ -4388,6 +4463,7 @@ mod tests {
         listed_sandboxes: Vec<DriverSandbox>,
         current_sandboxes: Vec<DriverSandbox>,
         workspace_rpcs_unimplemented: bool,
+        create_error: Option<Code>,
     }
 
     #[tonic::async_trait]
@@ -4481,6 +4557,9 @@ mod tests {
             &self,
             _request: Request<CreateSandboxRequest>,
         ) -> Result<tonic::Response<CreateSandboxResponse>, Status> {
+            if let Some(code) = self.create_error {
+                return Err(Status::new(code, "test sandbox create failed"));
+            }
             Ok(tonic::Response::new(CreateSandboxResponse {}))
         }
 
@@ -5951,10 +6030,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn startup_recovers_managed_resume_misreported_as_stopped_without_starting_compute() {
-        let driver = ControlledDriver::new();
-        let runtime = test_runtime(driver.clone()).await;
+    fn misreported_stopped_runner() -> Sandbox {
         let mut sandbox = sandbox_record("managed", "managed", SandboxPhase::Stopped);
         let metadata = sandbox.metadata.as_mut().unwrap();
         metadata
@@ -5973,6 +6049,76 @@ mod tests {
                 status: "True".into(),
                 ..Default::default()
             });
+        sandbox
+    }
+
+    #[tokio::test]
+    async fn reconcile_recovers_managed_resume_after_inconclusive_startup_and_watch() {
+        let driver = ControlledDriver::new();
+        let runtime = test_runtime(driver.clone()).await;
+        runtime
+            .store
+            .put_message(&misreported_stopped_runner())
+            .await
+            .unwrap();
+        driver.set_get_outcome(ControlledGetOutcome::Error(
+            "backend temporarily unavailable",
+        ));
+        runtime.start_persisted_sandboxes().await.unwrap();
+        let ready = ready_driver_sandbox("managed", "managed");
+        runtime.apply_sandbox_update(ready.clone()).await.unwrap();
+        let stopped = runtime
+            .store
+            .get_message::<Sandbox>("managed")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stopped.phase(), SandboxPhase::Stopped as i32);
+        driver.set_get_outcome(ControlledGetOutcome::Sandbox(Box::new(ready.clone())));
+        runtime
+            .reconcile_snapshot_sandbox(ready, i64::MAX)
+            .await
+            .unwrap();
+        let recovered = runtime
+            .store
+            .get_message::<Sandbox>("managed")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(recovered.phase(), SandboxPhase::Starting as i32);
+        assert_eq!(driver.start_calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn sandbox_scan_reaches_later_records_after_pruning_previous_page() {
+        let runtime = test_runtime(ControlledDriver::new()).await;
+        for id in ["b", "a", "c"] {
+            runtime
+                .store
+                .put_message(&sandbox_record(id, id, SandboxPhase::Provisioning))
+                .await
+                .unwrap();
+        }
+        let mut records = std::pin::pin!(runtime.sandbox_records(1));
+        for expected in ["a", "b", "c"] {
+            let row = records.try_next().await.unwrap().unwrap();
+            assert_eq!(row.id, expected);
+            assert!(
+                runtime
+                    .store
+                    .delete(Sandbox::object_type(), expected)
+                    .await
+                    .unwrap()
+            );
+        }
+        assert!(records.try_next().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn startup_recovers_managed_resume_misreported_as_stopped_without_starting_compute() {
+        let driver = ControlledDriver::new();
+        let runtime = test_runtime(driver.clone()).await;
+        let sandbox = misreported_stopped_runner();
         runtime.store.put_message(&sandbox).await.unwrap();
         driver.set_get_outcome(ControlledGetOutcome::Sandbox(Box::new(
             ready_driver_sandbox("managed", "managed"),
@@ -8058,8 +8204,113 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn missing_workspace_keeps_its_error_until_the_driver_observes_recovery() {
+        let runtime = test_runtime(Arc::new(TestDriver::default())).await;
+        let sandbox = sandbox_record("runner-id", "runner", SandboxPhase::Starting);
+        runtime.store.put_message(&sandbox).await.unwrap();
+
+        let mut snapshot = ready_driver_sandbox("runner-id", "runner");
+        for (status, expected_phase, expected_reason) in [
+            (
+                Some(make_driver_status(make_driver_condition(
+                    "WorkspaceVolumeNotFound",
+                    "Disk not found",
+                ))),
+                SandboxPhase::Error,
+                "WorkspaceVolumeNotFound",
+            ),
+            (None, SandboxPhase::Error, "WorkspaceVolumeNotFound"),
+            (
+                Some(make_driver_status(make_driver_condition(
+                    "DependenciesNotReady",
+                    "Replacement Pod is starting",
+                ))),
+                SandboxPhase::Provisioning,
+                "DependenciesNotReady",
+            ),
+        ] {
+            snapshot.status = status;
+            runtime
+                .apply_watch_event(sandbox_watch_event(snapshot.clone()))
+                .await
+                .unwrap();
+            let stored = runtime
+                .store
+                .get_message::<Sandbox>("runner-id")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(stored.phase(), expected_phase as i32);
+            assert_eq!(ready_condition(&stored).unwrap().reason, expected_reason);
+        }
+
+        register_test_supervisor_session(&runtime, "runner-id");
+        runtime
+            .apply_watch_event(sandbox_watch_event(ready_driver_sandbox(
+                "runner-id",
+                "runner",
+            )))
+            .await
+            .unwrap();
+        let stored = runtime
+            .store
+            .get_message::<Sandbox>("runner-id")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.phase(), SandboxPhase::Ready as i32);
+    }
+
+    #[tokio::test]
+    async fn kubernetes_pod_failed_watch_update_reports_terminal_sandbox_error() {
+        let runtime = test_runtime(Arc::new(TestDriver::default())).await;
+        let sandbox = sandbox_record("sb-failed-pod", "failed-pod", SandboxPhase::Provisioning);
+        runtime.store.put_message(&sandbox).await.unwrap();
+
+        let mut status = make_driver_status(make_driver_condition(
+            "DependenciesNotReady",
+            "Pod is not ready",
+        ));
+        status.conditions.push(DriverCondition {
+            r#type: "Finished".into(),
+            status: "True".into(),
+            reason: "PodFailed".into(),
+            message: "Sandbox pod has failed".into(),
+            last_transition_time: String::new(),
+        });
+        runtime
+            .apply_watch_event(WatchSandboxesEvent {
+                payload: Some(watch_sandboxes_event::Payload::Sandbox(
+                    WatchSandboxesSandboxEvent {
+                        sandbox: Some(DriverSandbox {
+                            id: sandbox.object_id().into(),
+                            name: sandbox.object_name().into(),
+                            workspace: sandbox.object_workspace().into(),
+                            status: Some(status),
+                            ..DriverSandbox::default()
+                        }),
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+
+        let observed = runtime
+            .store
+            .get_message::<Sandbox>(sandbox.object_id())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            SandboxPhase::try_from(observed.phase()).unwrap(),
+            SandboxPhase::Error
+        );
+    }
+
+    #[tokio::test]
     async fn reconcile_store_with_backend_applies_driver_snapshot() {
         let runtime = test_runtime(Arc::new(TestDriver {
+            create_error: None,
             workspace_rpcs_unimplemented: false,
             listed_sandboxes: vec![DriverSandbox {
                 id: "sb-1".to_string(),
@@ -8248,6 +8499,7 @@ mod tests {
     #[tokio::test]
     async fn reconcile_store_with_backend_does_not_recreate_missing_record_from_snapshot() {
         let runtime = test_runtime(Arc::new(TestDriver {
+            create_error: None,
             workspace_rpcs_unimplemented: false,
             listed_sandboxes: vec![DriverSandbox {
                 id: "sb-1".to_string(),
@@ -8969,6 +9221,93 @@ mod tests {
                 FakeComputeDriverCall::GetGatewayListenerRequirements,
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn kubernetes_create_with_lost_response_preserves_sandbox_for_reconciliation() {
+        let mut runtime = test_runtime(Arc::new(TestDriver {
+            create_error: Some(Code::Unavailable),
+            listed_sandboxes: vec![DriverSandbox {
+                id: "sb-create-timeout".into(),
+                name: "create-timeout".into(),
+                workspace: "default".into(),
+                status: Some(make_ready_driver_status()),
+                ..DriverSandbox::default()
+            }],
+            ..TestDriver::default()
+        }))
+        .await;
+        runtime.driver_info.name = ComputeDriverKind::Kubernetes.as_str().into();
+        let sandbox = sandbox_record(
+            "sb-create-timeout",
+            "create-timeout",
+            SandboxPhase::Provisioning,
+        );
+
+        let error = runtime.create_sandbox(sandbox, None).await.unwrap_err();
+        assert_eq!(error.code(), Code::Unavailable);
+        let persisted = runtime
+            .store
+            .get_message_by_name::<Sandbox>("default", "create-timeout")
+            .await
+            .unwrap()
+            .expect("create readback must find the original sandbox record");
+        assert_eq!(persisted.object_id(), "sb-create-timeout");
+
+        register_test_supervisor_session(&runtime, persisted.object_id());
+        runtime
+            .reconcile_store_with_backend(Duration::ZERO)
+            .await
+            .unwrap();
+        let reconciled = runtime
+            .store
+            .get_message::<Sandbox>(persisted.object_id())
+            .await
+            .unwrap()
+            .expect("reconciliation must keep the sandbox when Kubernetes has the same ID");
+        assert_eq!(
+            SandboxPhase::try_from(reconciled.phase()).unwrap(),
+            SandboxPhase::Ready
+        );
+    }
+
+    #[tokio::test]
+    async fn kubernetes_create_without_workload_releases_name_after_absence_is_confirmed() {
+        for code in [Code::AlreadyExists, Code::DeadlineExceeded] {
+            let mut runtime = test_runtime(Arc::new(TestDriver {
+                create_error: Some(code),
+                ..TestDriver::default()
+            }))
+            .await;
+            runtime.driver_info.name = ComputeDriverKind::Kubernetes.as_str().into();
+            let sandbox =
+                sandbox_record("sb-no-workload", "no-workload", SandboxPhase::Provisioning);
+
+            let error = runtime.create_sandbox(sandbox, None).await.unwrap_err();
+            assert_eq!(error.code(), code);
+            if code == Code::DeadlineExceeded {
+                assert!(
+                    runtime
+                        .store
+                        .get_message::<Sandbox>("sb-no-workload")
+                        .await
+                        .unwrap()
+                        .is_some()
+                );
+                runtime
+                    .reconcile_store_with_backend(Duration::ZERO)
+                    .await
+                    .unwrap();
+            }
+            assert!(
+                runtime
+                    .store
+                    .get_message_by_name::<Sandbox>("default", "no-workload")
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
     }
 
     #[tokio::test]

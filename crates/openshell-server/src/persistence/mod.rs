@@ -157,7 +157,7 @@ pub fn generate_name() -> String {
 /// Extracted to avoid repeating the identical decode-and-hydrate block across
 /// `get_message`, `get_message_by_name`, `list_messages`, and
 /// `list_messages_with_selector`.
-fn decode_record<T: Message + Default + SetResourceVersion>(
+pub fn decode_record<T: Message + Default + SetResourceVersion>(
     record: ObjectRecord,
 ) -> PersistenceResult<T> {
     let mut message = T::decode(record.payload.as_slice())
@@ -465,6 +465,21 @@ impl Store {
         offset: u32,
     ) -> PersistenceResult<Vec<ObjectRecord>> {
         store_dispatch_traced!(self.list_by_type(object_type, limit, offset))
+    }
+
+    /// Scan in immutable ID order so pruning a record cannot shift the next page.
+    #[tracing::instrument(
+        name = "store",
+        skip_all,
+        fields(otel.name = "store.list_by_type_after_id", otel.status_code = tracing::field::Empty, object_type = %object_type)
+    )]
+    pub(crate) async fn list_by_type_after_id(
+        &self,
+        object_type: &str,
+        limit: u32,
+        after_id: &str,
+    ) -> PersistenceResult<Vec<ObjectRecord>> {
+        store_dispatch_traced!(self.list_by_type_after_id(object_type, limit, after_id))
     }
 
     /// List objects by type and application-owned scope.

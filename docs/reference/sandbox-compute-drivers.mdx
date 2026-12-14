@@ -348,6 +348,13 @@ all gateway replicas to support the managed lifecycle before enabling it.
 Resume the affected stopped Runners and verify their Edge connections before
 disabling the setting or rolling back the gateway.
 
+If Alibaba Cloud CSI repeatedly reports that the current pod's workspace disk
+cannot be found during startup, the gateway reports `WorkspaceVolumeNotFound`.
+The driver checks recent kubelet mount warnings for the same disk and Pod.
+If Kubernetes temporarily cannot serve the diagnostic reads, the gateway keeps
+the last observed status until it can check again.
+The Sandbox and PVC are kept for investigation.
+
 For maintainer-level implementation details, refer to the [Kubernetes driver README](https://github.com/NVIDIA/OpenShell/blob/main/crates/openshell-driver-kubernetes/README.md).
 
 | Gateway configuration | Helm value | Description |

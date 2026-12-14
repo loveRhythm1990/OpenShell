@@ -504,6 +504,32 @@ LIMIT ?2 OFFSET ?3
         Ok(rows.into_iter().map(row_to_object_record).collect())
     }
 
+    pub async fn list_by_type_after_id(
+        &self,
+        object_type: &str,
+        limit: u32,
+        after_id: &str,
+    ) -> PersistenceResult<Vec<ObjectRecord>> {
+        let rows = sqlx::query(
+            r#"
+SELECT "object_type", "id", "name", "workspace", "payload", "created_at_ms", "updated_at_ms", "labels", "resource_version"
+FROM "objects"
+WHERE "object_type" = ?1
+AND "id" > ?3
+ORDER BY "id"
+LIMIT ?2
+"#,
+        )
+        .bind(object_type)
+        .bind(i64::from(limit))
+        .bind(after_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| map_db_error(&e))?;
+
+        Ok(rows.into_iter().map(row_to_object_record).collect())
+    }
+
     pub async fn list_with_membership(
         &self,
         object_type: &str,

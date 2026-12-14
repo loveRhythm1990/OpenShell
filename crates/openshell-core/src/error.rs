@@ -122,6 +122,9 @@ pub enum ComputeDriverError {
     /// A precondition for the operation was not met.
     #[error("{0}")]
     Precondition(String),
+    /// The backend may have created the sandbox, but did not confirm the result.
+    #[error("sandbox creation outcome is unknown")]
+    CreateOutcomeUnknown,
     /// Generic error message.
     #[error("{0}")]
     Message(String),
@@ -134,6 +137,7 @@ impl From<ComputeDriverError> for tonic::Status {
             ComputeDriverError::NotFound => Self::not_found("sandbox not found"),
             ComputeDriverError::InvalidArgument(m) => Self::invalid_argument(m),
             ComputeDriverError::Precondition(m) => Self::failed_precondition(m),
+            ComputeDriverError::CreateOutcomeUnknown => Self::unavailable(err.to_string()),
             ComputeDriverError::Message(m) => Self::internal(m),
         }
     }

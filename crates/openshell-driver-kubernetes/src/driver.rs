@@ -10,6 +10,7 @@ use crate::config::{
     SupervisorSideloadMethod, SupervisorTopology, WorkspaceMode, is_dns_1123_label,
     managed_namespace, validate_managed_namespace_name,
 };
+use futures::stream::{BoxStream, FuturesUnordered};
 use futures::{Stream, StreamExt, TryStreamExt};
 use k8s_openapi::api::core::v1::{
     Event as KubeEventObj, Namespace, Node, PersistentVolumeClaimVolumeSource, Pod, Secret,
@@ -73,11 +74,24 @@ pub enum KubernetesDriverError {
     InvalidArgument(String),
     #[error("{0}")]
     Precondition(String),
+    #[error("sandbox creation outcome is unknown")]
+    CreateOutcomeUnknown,
     #[error("{0}")]
     Message(String),
 }
 
 impl KubernetesDriverError {
+    fn from_create_error(err: KubeError) -> Self {
+        match &err {
+            KubeError::Api(api) if (400..500).contains(&api.code) && api.code != 408 => {
+                Self::from_kube(err)
+            }
+            // The API server may have committed the POST before a transport,
+            // timeout, or server error prevented confirmation.
+            _ => Self::CreateOutcomeUnknown,
+        }
+    }
+
     fn from_kube(err: KubeError) -> Self {
         match err {
             KubeError::Api(api) if api.code == 409 => Self::AlreadyExists,
@@ -93,6 +107,7 @@ impl From<KubernetesDriverError> for openshell_core::ComputeDriverError {
             KubernetesDriverError::NotFound => Self::NotFound,
             KubernetesDriverError::InvalidArgument(m) => Self::InvalidArgument(m),
             KubernetesDriverError::Precondition(m) => Self::Precondition(m),
+            KubernetesDriverError::CreateOutcomeUnknown => Self::CreateOutcomeUnknown,
             KubernetesDriverError::Message(m) => Self::Message(m),
         }
     }
@@ -732,10 +747,7 @@ impl KubernetesComputeDriver {
                             )));
                         }
                     };
-                if !is_namespace_owned_by_gateway(
-                    existing.metadata.labels.as_ref(),
-                    &self.config.gateway_id,
-                ) {
+                if !has_gateway_labels(existing.metadata.labels.as_ref(), &self.config.gateway_id) {
                     return Err(KubernetesDriverError::Precondition(format!(
                         "namespace {ns_name} exists but is not owned by this gateway"
                     )));
@@ -974,7 +986,7 @@ impl KubernetesComputeDriver {
             }
         };
 
-        if !is_namespace_owned_by_gateway(ns.metadata.labels.as_ref(), &self.config.gateway_id) {
+        if !has_gateway_labels(ns.metadata.labels.as_ref(), &self.config.gateway_id) {
             debug!(
                 namespace = %ns_name,
                 "namespace not owned by this gateway, skipping delete"
@@ -1249,20 +1261,16 @@ impl KubernetesComputeDriver {
         let selector = self.sandbox_lookup_selector(sandbox_id);
         let lp = ListParams::default().labels(&selector);
         match tokio::time::timeout(KUBE_API_TIMEOUT, agent_sandbox_api.api.list(&lp)).await {
-            Ok(Ok(list)) => list.items.into_iter().next().map_or_else(
-                || {
+            Ok(Ok(list)) => {
+                let Some(obj) = list.items.into_iter().next() else {
                     debug!(sandbox_id = %sandbox_id, "Sandbox not found in Kubernetes");
-                    Ok(None)
-                },
-                |obj| {
-                    let ns = obj
-                        .metadata
-                        .namespace
-                        .clone()
-                        .unwrap_or_else(|| self.config.namespace.clone());
-                    Ok(sandbox_from_object(&ns, obj).ok().map(|(_, s)| s))
-                },
-            ),
+                    return Ok(None);
+                };
+                Ok(observe_sandbox(&self.client, &self.config.namespace, obj)
+                    .await
+                    .ok()
+                    .map(|(_, sandbox)| sandbox))
+            }
             Ok(Err(err)) => {
                 warn!(
                     sandbox_id = %sandbox_id,
@@ -1304,17 +1312,10 @@ impl KubernetesComputeDriver {
         .await
         {
             Ok(Ok(list)) => {
-                let mut sandboxes: Vec<Sandbox> = list
-                    .items
-                    .into_iter()
-                    .filter_map(|obj| {
+                let mut sandboxes: Vec<Sandbox> = futures::stream::iter(list.items)
+                    .map(|obj| async move {
                         let name = obj.metadata.name.clone().unwrap_or_default();
-                        let ns = obj
-                            .metadata
-                            .namespace
-                            .clone()
-                            .unwrap_or_else(|| self.config.namespace.clone());
-                        match sandbox_from_object(&ns, obj) {
+                        match observe_sandbox(&self.client, &self.config.namespace, obj).await {
                             Ok((_, s)) => Some(s),
                             Err(err) => {
                                 warn!(object_name = %name, error = %err, "skipping unrecognized Sandbox in list");
@@ -1322,7 +1323,10 @@ impl KubernetesComputeDriver {
                             }
                         }
                     })
-                    .collect();
+                    .buffer_unordered(MAX_DISK_CHECKS)
+                    .filter_map(futures::future::ready)
+                    .collect()
+                    .await;
                 sandboxes.sort_by(|left, right| {
                     left.name
                         .cmp(&right.name)
@@ -1510,7 +1514,7 @@ impl KubernetesComputeDriver {
                     error = %err,
                     "Failed to create sandbox in Kubernetes"
                 );
-                Err(KubernetesDriverError::from_kube(err))
+                Err(KubernetesDriverError::from_create_error(err))
             }
             Err(_elapsed) => {
                 warn!(
@@ -1519,10 +1523,7 @@ impl KubernetesComputeDriver {
                     timeout_secs = KUBE_API_TIMEOUT.as_secs(),
                     "Timed out creating sandbox in Kubernetes"
                 );
-                Err(KubernetesDriverError::Message(format!(
-                    "timed out after {}s waiting for Kubernetes API",
-                    KUBE_API_TIMEOUT.as_secs()
-                )))
+                Err(KubernetesDriverError::CreateOutcomeUnknown)
             }
         }
     }
@@ -1630,7 +1631,38 @@ impl KubernetesComputeDriver {
             .ok_or_else(field_missing)?;
         let name = object.metadata.name.as_deref().ok_or_else(field_missing)?;
         let uid = object.metadata.uid.as_deref().ok_or_else(field_missing)?;
-        let secret_name = format!("moi-runner-{uid}");
+        // A CR patch is the commit point. Its current pod template must keep
+        // referring to the previous credential if the patch conflicts.
+        let legacy_name = format!("moi-runner-{uid}");
+        let versioned_name = format!("{legacy_name}-{generation}");
+        let secret_name = if startup_credential_generation(&object.metadata)? == generation {
+            // A retry can refer to a credential written by an older driver.
+            let env = object.data["spec"]["podTemplate"]["spec"]["containers"][0]["env"]
+                .as_array()
+                .ok_or_else(field_missing)?;
+            let references = |secret: &str| {
+                openshell_core::sandbox_env::MOI_RUNNER_CREDENTIAL_NAMES
+                    .iter()
+                    .all(|name| {
+                        env.iter().any(|e| {
+                            e["name"] == *name
+                                && e["valueFrom"]["secretKeyRef"]["name"] == secret
+                                && e["valueFrom"]["secretKeyRef"]["key"] == "token"
+                        })
+                    })
+            };
+            if references(&legacy_name) {
+                legacy_name
+            } else if references(&versioned_name) {
+                versioned_name
+            } else {
+                return Err(KubernetesDriverError::Precondition(
+                    "unexpected startup credential reference".to_string(),
+                ));
+            }
+        } else {
+            versioned_name
+        };
         let patch =
             startup_credential_patch(&object, &lookup.resource.version, &secret_name, generation)?;
         let secrets: Api<Secret> = Api::namespaced(self.client.clone(), namespace);
@@ -1643,11 +1675,7 @@ impl KubernetesComputeDriver {
         };
 
         tokio::time::timeout(KUBE_API_TIMEOUT, async {
-            let current = secrets
-                .get_opt(&secret_name)
-                .await
-                .map_err(|_| startup_credential_io_error())?;
-            let mut secret = Secret {
+            let secret = Secret {
                 metadata: ObjectMeta {
                     name: Some(secret_name.clone()),
                     owner_references: Some(vec![owner]),
@@ -1657,51 +1685,36 @@ impl KubernetesComputeDriver {
                     )])),
                     ..Default::default()
                 },
+                immutable: Some(true),
                 data: Some(BTreeMap::from([(
                     "token".to_string(),
                     k8s_openapi::ByteString(token.into_bytes()),
                 )])),
                 ..Default::default()
             };
-            if let Some(current) = current {
-                if !current
-                    .metadata
-                    .owner_references
-                    .as_ref()
-                    .is_some_and(|refs| refs.len() == 1 && refs[0].uid == uid)
-                {
-                    return Err(KubernetesDriverError::Precondition(
-                        "startup credential has an unexpected owner".to_string(),
-                    ));
-                }
-                let old_generation = startup_credential_generation(&current.metadata)?;
-                if old_generation > generation {
-                    return Err(KubernetesDriverError::Precondition(
-                        "startup credential generation is stale".to_string(),
-                    ));
-                }
-                if old_generation == generation && current.data != secret.data {
-                    return Err(KubernetesDriverError::Precondition(
-                        "startup credential differs for the same generation".to_string(),
-                    ));
-                }
-                if old_generation < generation {
-                    secret.metadata.resource_version = Some(
-                        current
-                            .metadata
-                            .resource_version
-                            .ok_or_else(field_missing)?,
-                    );
-                    secrets
-                        .replace(&secret_name, &PostParams::default(), &secret)
+            // Create-only makes concurrent preparations of the same generation
+            // idempotent without changing a credential that a pod can already use.
+            match secrets.create(&PostParams::default(), &secret).await {
+                Ok(_) => {}
+                Err(kube::Error::Api(response)) if response.code == 409 => {
+                    let current = secrets
+                        .get(&secret_name)
                         .await
                         .map_err(|_| startup_credential_io_error())?;
+                    if !current
+                        .metadata
+                        .owner_references
+                        .as_ref()
+                        .is_some_and(|refs| refs.len() == 1 && refs[0].uid == uid)
+                        || startup_credential_generation(&current.metadata)? != generation
+                        || current.data != secret.data
+                    {
+                        return Err(KubernetesDriverError::Precondition(
+                            "stored startup credential does not match this preparation".to_string(),
+                        ));
+                    }
                 }
-            } else {
-                secrets
-                    .create(&PostParams::default(), &secret)
-                    .await
-                    .map_err(|_| startup_credential_io_error())?;
+                Err(_) => return Err(startup_credential_io_error()),
             }
 
             if let Some(patch) = patch {
@@ -1880,34 +1893,93 @@ impl KubernetesComputeDriver {
         let delete_api = self
             .supported_agent_sandbox_api(self.client.clone(), &obj_namespace)
             .await?;
-        let dp = DeleteParams::default().preconditions(preconditions);
-        match tokio::time::timeout(KUBE_API_TIMEOUT, delete_api.api.delete(&kube_name, &dp)).await {
-            Ok(Ok(_response)) => {
-                info!(sandbox_id = %sandbox_id, namespace = %obj_namespace, "Sandbox deleted from Kubernetes");
-                Ok(true)
-            }
-            Ok(Err(KubeError::Api(err))) if err.code == 404 || err.code == 409 => {
-                debug!(sandbox_id = %sandbox_id, "Sandbox not found in Kubernetes (already deleted or replaced)");
-                Ok(false)
-            }
-            Ok(Err(err)) => {
-                warn!(
-                    sandbox_id = %sandbox_id,
-                    error = %err,
-                    "Failed to delete sandbox from Kubernetes"
-                );
-                Err(err.to_string())
-            }
-            Err(_elapsed) => {
-                warn!(
-                    sandbox_id = %sandbox_id,
-                    timeout_secs = KUBE_API_TIMEOUT.as_secs(),
-                    "Timed out deleting sandbox from Kubernetes"
-                );
-                Err(format!(
-                    "timed out after {}s waiting for Kubernetes API",
-                    KUBE_API_TIMEOUT.as_secs()
-                ))
+        let mut preconditions = preconditions;
+        let deadline = tokio::time::Instant::now() + KUBE_API_TIMEOUT;
+        let mut can_retry = true;
+        loop {
+            let params = DeleteParams::default().preconditions(preconditions.clone());
+            match tokio::time::timeout_at(deadline, delete_api.api.delete(&kube_name, &params))
+                .await
+            {
+                Ok(Ok(_response)) => {
+                    info!(sandbox_id = %sandbox_id, namespace = %obj_namespace, "Sandbox deleted from Kubernetes");
+                    return Ok(true);
+                }
+                Ok(Err(KubeError::Api(err))) if err.code == 404 => {
+                    debug!(sandbox_id = %sandbox_id, "Sandbox not found in Kubernetes (already deleted)");
+                    return Ok(false);
+                }
+                Ok(Err(KubeError::Api(err))) if err.code == 409 => {
+                    // Recheck the object's identity before retrying. A controller
+                    // can update its status between the list and the DELETE.
+                    let current = match tokio::time::timeout_at(
+                        deadline,
+                        delete_api.api.get_opt(&kube_name),
+                    )
+                    .await
+                    {
+                        Ok(Ok(Some(current))) => current,
+                        Ok(Ok(None)) => return Ok(false),
+                        Ok(Err(probe_err)) => {
+                            return Err(format!(
+                                "failed to confirm Kubernetes sandbox {kube_name} absence after delete conflict: {probe_err}"
+                            ));
+                        }
+                        Err(_) => {
+                            return Err(format!(
+                                "timed out confirming Kubernetes sandbox {kube_name} absence after delete conflict"
+                            ));
+                        }
+                    };
+                    if let (Some(original), Some(observed)) = (
+                        preconditions.uid.as_deref(),
+                        current.metadata.uid.as_deref(),
+                    ) {
+                        if original != observed {
+                            return Ok(false);
+                        }
+                        // GET by name does not apply the original LIST selector.
+                        // A label change can move the same UID to another gateway.
+                        let labels = current.metadata.labels.as_ref();
+                        if can_retry
+                            && has_gateway_labels(labels, &self.config.gateway_id)
+                            && labels
+                                .and_then(|l| l.get(LABEL_SANDBOX_ID))
+                                .is_some_and(|id| id == sandbox_id)
+                            && let (Some(old), Some(fresh)) = (
+                                &preconditions.resource_version,
+                                current.metadata.resource_version,
+                            )
+                            && old != &fresh
+                        {
+                            preconditions.resource_version = Some(fresh);
+                            can_retry = false;
+                            continue;
+                        }
+                    }
+                    return Err(format!(
+                        "delete conflict for Kubernetes sandbox {kube_name}: {err}"
+                    ));
+                }
+                Ok(Err(err)) => {
+                    warn!(
+                        sandbox_id = %sandbox_id,
+                        error = %err,
+                        "Failed to delete sandbox from Kubernetes"
+                    );
+                    return Err(err.to_string());
+                }
+                Err(_elapsed) => {
+                    warn!(
+                        sandbox_id = %sandbox_id,
+                        timeout_secs = KUBE_API_TIMEOUT.as_secs(),
+                        "Timed out deleting sandbox from Kubernetes"
+                    );
+                    return Err(format!(
+                        "timed out after {}s waiting for Kubernetes API",
+                        KUBE_API_TIMEOUT.as_secs()
+                    ));
+                }
             }
         }
     }
@@ -1945,109 +2017,10 @@ impl KubernetesComputeDriver {
             .await?;
         let event_api: Api<KubeEventObj> = Api::namespaced(self.watch_client.clone(), &namespace);
         let watcher_config = watcher::Config::default().labels(&openshell_sandbox_label_selector());
-        let mut sandbox_stream = watcher::watcher(agent_sandbox_api.api, watcher_config).boxed();
-        let mut event_stream = watcher::watcher(event_api, watcher::Config::default()).boxed();
-        let (tx, rx) = mpsc::channel(256);
-
-        tokio::spawn(async move {
-            let mut sandbox_name_to_id = std::collections::HashMap::<String, String>::new();
-            let mut agent_pod_to_id = std::collections::HashMap::<String, String>::new();
-
-            loop {
-                tokio::select! {
-                    result = sandbox_stream.try_next() => match result {
-                        Ok(Some(Event::Applied(obj))) => {
-                            if let Ok((kube_name, sandbox)) = sandbox_from_object(&namespace, obj) {
-                                update_indexes(&mut sandbox_name_to_id, &mut agent_pod_to_id, &kube_name, &sandbox);
-                                let event = WatchSandboxesEvent {
-                                    payload: Some(watch_sandboxes_event::Payload::Sandbox(
-                                        WatchSandboxesSandboxEvent { sandbox: Some(sandbox) }
-                                    )),
-                                };
-                                if tx.send(Ok(event)).await.is_err() {
-                                    break;
-                                }
-                            }
-                        }
-                        Ok(Some(Event::Deleted(obj))) => {
-                            if is_openshell_managed(&obj)
-                                && let Ok(sandbox_id) = sandbox_id_from_object(&obj)
-                            {
-                                remove_indexes(&mut sandbox_name_to_id, &mut agent_pod_to_id, &sandbox_id);
-                                let event = WatchSandboxesEvent {
-                                    payload: Some(watch_sandboxes_event::Payload::Deleted(
-                                        WatchSandboxesDeletedEvent { sandbox_id }
-                                    )),
-                                };
-                                if tx.send(Ok(event)).await.is_err() {
-                                    break;
-                                }
-                            }
-                        }
-                        Ok(Some(Event::Restarted(objs))) => {
-                            for obj in objs {
-                                if let Ok((kube_name, sandbox)) = sandbox_from_object(&namespace, obj) {
-                                    update_indexes(&mut sandbox_name_to_id, &mut agent_pod_to_id, &kube_name, &sandbox);
-                                    let event = WatchSandboxesEvent {
-                                        payload: Some(watch_sandboxes_event::Payload::Sandbox(
-                                            WatchSandboxesSandboxEvent { sandbox: Some(sandbox) }
-                                        )),
-                                    };
-                                    if tx.send(Ok(event)).await.is_err() {
-                                        return;
-                                    }
-                                }
-                            }
-                        }
-                        Ok(None) => {
-                            let _ = tx.send(Err(KubernetesDriverError::Message(
-                                "sandbox watcher stream ended unexpectedly".to_string()
-                            ))).await;
-                            break;
-                        }
-                        Err(err) => {
-                            let _ = tx.send(Err(KubernetesDriverError::Message(err.to_string()))).await;
-                            break;
-                        }
-                    },
-                    result = event_stream.try_next() => match result {
-                        Ok(Some(Event::Applied(obj))) => {
-                            if let Some((sandbox_id, event)) = map_kube_event_to_platform(
-                                &sandbox_name_to_id,
-                                &agent_pod_to_id,
-                                &obj,
-                            ) {
-                                let event = WatchSandboxesEvent {
-                                    payload: Some(watch_sandboxes_event::Payload::PlatformEvent(
-                                        WatchSandboxesPlatformEvent { sandbox_id, event: Some(event) }
-                                    )),
-                                };
-                                if tx.send(Ok(event)).await.is_err() {
-                                    break;
-                                }
-                            }
-                        }
-                        Ok(Some(Event::Deleted(_))) => {}
-                        Ok(Some(Event::Restarted(_))) => {
-                            debug!(namespace = %namespace, "Kubernetes event watcher restarted");
-                        }
-                        Ok(None) => {
-                            let _ = tx.send(Err(KubernetesDriverError::Message(
-                                "kubernetes event watcher stream ended".to_string()
-                            ))).await;
-                            break;
-                        }
-                        Err(err) => {
-                            let _ = tx.send(Err(KubernetesDriverError::Message(err.to_string()))).await;
-                            break;
-                        }
-                    },
-                    () = tx.closed() => break,
-                }
-            }
-        });
-
-        Ok(Box::pin(ReceiverStream::new(rx)))
+        Ok(self.sandbox_watch_stream(
+            watcher::watcher(agent_sandbox_api.api, watcher_config).boxed(),
+            Some(watcher::watcher(event_api, watcher::Config::default()).boxed()),
+        ))
     }
 
     async fn watch_sandboxes_cluster_wide(&self) -> Result<WatchStream, String> {
@@ -2058,76 +2031,144 @@ impl KubernetesComputeDriver {
             Self::cluster_wide_sandbox_api(self.watch_client.clone(), sandbox_api_version);
         let selector = self.openshell_sandbox_selector();
         let watcher_config = watcher::Config::default().labels(&selector);
-        let mut sandbox_stream = watcher::watcher(cluster_api.api, watcher_config).boxed();
-        let (tx, rx) = mpsc::channel(256);
-        let default_namespace = self.config.namespace.clone();
+        Ok(self.sandbox_watch_stream(
+            watcher::watcher(cluster_api.api, watcher_config).boxed(),
+            None,
+        ))
+    }
 
+    fn sandbox_watch_stream(
+        &self,
+        mut objects: BoxStream<'static, watcher::Result<Event<DynamicObject>>>,
+        events: Option<BoxStream<'static, watcher::Result<Event<KubeEventObj>>>>,
+    ) -> WatchStream {
+        use std::collections::HashMap;
+
+        let index_events = events.is_some();
+        let mut events = events.unwrap_or_else(|| futures::stream::pending().boxed());
+        let (tx, rx) = mpsc::channel(256);
+        let namespace = self.config.namespace.clone();
+        let client = self.client.clone();
         tokio::spawn(async move {
+            let mut sandbox_names = HashMap::new();
+            let mut pod_names = HashMap::new();
+            let slots = Arc::new(tokio::sync::Semaphore::new(MAX_DISK_CHECKS));
+            let mut pending = FuturesUnordered::new();
+            let mut checks = HashMap::<String, futures::future::AbortHandle>::new();
             loop {
-                tokio::select! {
-                    result = sandbox_stream.try_next() => match result {
-                        Ok(Some(Event::Applied(obj))) => {
-                            let ns = obj.metadata.namespace.clone()
-                                .unwrap_or_else(|| default_namespace.clone());
-                            if let Ok((_kube_name, sandbox)) = sandbox_from_object(&ns, obj) {
-                                let event = WatchSandboxesEvent {
-                                    payload: Some(watch_sandboxes_event::Payload::Sandbox(
-                                        WatchSandboxesSandboxEvent { sandbox: Some(sandbox) }
-                                    )),
-                                };
-                                if tx.send(Ok(event)).await.is_err() {
-                                    break;
-                                }
-                            }
+                let payload = tokio::select! {
+                    () = tx.closed() => break,
+                    Some(completed) = pending.next(), if !pending.is_empty() => {
+                        let Ok(sandbox): Result<Sandbox, futures::future::Aborted> = completed else {
+                            continue;
+                        };
+                        checks.remove(&sandbox.id);
+                        sandbox_watch_payload(sandbox)
+                    }
+                    item = events.try_next() => match item {
+                        Ok(Some(Event::Applied(event))) => {
+                            let Some((sandbox_id, event)) = map_kube_event_to_platform(
+                                &sandbox_names, &pod_names, &event,
+                            ) else {
+                                continue;
+                            };
+                            watch_sandboxes_event::Payload::PlatformEvent(WatchSandboxesPlatformEvent { sandbox_id, event: Some(event) })
                         }
-                        Ok(Some(Event::Deleted(obj))) => {
-                            if is_openshell_managed(&obj)
-                                && let Ok(sandbox_id) = sandbox_id_from_object(&obj)
-                            {
-                                let event = WatchSandboxesEvent {
-                                    payload: Some(watch_sandboxes_event::Payload::Deleted(
-                                        WatchSandboxesDeletedEvent { sandbox_id }
-                                    )),
-                                };
-                                if tx.send(Ok(event)).await.is_err() {
-                                    break;
-                                }
-                            }
-                        }
-                        Ok(Some(Event::Restarted(objs))) => {
-                            for obj in objs {
-                                let ns = obj.metadata.namespace.clone()
-                                    .unwrap_or_else(|| default_namespace.clone());
-                                if let Ok((_kube_name, sandbox)) = sandbox_from_object(&ns, obj) {
-                                    let event = WatchSandboxesEvent {
-                                        payload: Some(watch_sandboxes_event::Payload::Sandbox(
-                                            WatchSandboxesSandboxEvent { sandbox: Some(sandbox) }
-                                        )),
-                                    };
-                                    if tx.send(Ok(event)).await.is_err() {
-                                        return;
-                                    }
-                                }
-                            }
-                        }
-                        Ok(None) => {
-                            let _ = tx.send(Err(KubernetesDriverError::Message(
-                                "sandbox watcher stream ended unexpectedly".to_string()
-                            ))).await;
-                            break;
-                        }
-                        Err(err) => {
-                            let _ = tx.send(Err(KubernetesDriverError::Message(err.to_string()))).await;
+                        Ok(Some(Event::Restarted(_) | Event::Deleted(_))) => continue,
+                        result => {
+                            send_watch_error(&tx, "kubernetes event", result.err()).await;
                             break;
                         }
                     },
-                    () = tx.closed() => break,
+                    item = objects.try_next() => {
+                        let event = match item {
+                            Ok(Some(event)) => event,
+                            result => {
+                                send_watch_error(&tx, "sandbox", result.err()).await;
+                                break;
+                            }
+                        };
+                        if let Event::Deleted(obj) = event {
+                            if !is_openshell_managed(&obj) {
+                                continue;
+                            }
+                            let Ok(sandbox_id) = sandbox_id_from_object(&obj) else {
+                                continue;
+                            };
+                            if let Some(check) = checks.remove(&sandbox_id) {
+                                check.abort();
+                            }
+                            if index_events {
+                                remove_indexes(&mut sandbox_names, &mut pod_names, &sandbox_id);
+                            }
+                            watch_sandboxes_event::Payload::Deleted(WatchSandboxesDeletedEvent { sandbox_id })
+                        } else {
+                            if matches!(event, Event::Restarted(_)) {
+                                pending.clear();
+                                checks.clear();
+                                sandbox_names.clear();
+                                pod_names.clear();
+                            }
+                            for obj in event.into_iter_applied() {
+                                let Ok((name, sandbox, check)) = prepare_sandbox_observation(&namespace, obj) else {
+                                    continue;
+                                };
+                                if index_events {
+                                    update_indexes(&mut sandbox_names, &mut pod_names, &name, &sandbox);
+                                }
+                                // A delayed probe must never overwrite a newer observation of the same sandbox.
+                                if let Some(previous) = checks.remove(&sandbox.id) {
+                                    previous.abort();
+                                }
+                                if let Some(check) = check {
+                                    let client = client.clone();
+                                    let slots = slots.clone();
+                                    let id = sandbox.id.clone();
+                                    let (probe, abort) = futures::future::abortable(async move {
+                                        let _slot = slots.acquire().await.expect("watch semaphore remains open");
+                                        check.observe(&client, sandbox).await
+                                    });
+                                    checks.insert(id, abort);
+                                    pending.push(probe);
+                                } else if tx.send(Ok(WatchSandboxesEvent { payload: Some(sandbox_watch_payload(sandbox)) })).await.is_err() {
+                                    return;
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                };
+                if tx
+                    .send(Ok(WatchSandboxesEvent {
+                        payload: Some(payload),
+                    }))
+                    .await
+                    .is_err()
+                {
+                    break;
                 }
             }
         });
-
-        Ok(Box::pin(ReceiverStream::new(rx)))
+        Box::pin(ReceiverStream::new(rx))
     }
+}
+
+fn sandbox_watch_payload(sandbox: Sandbox) -> watch_sandboxes_event::Payload {
+    watch_sandboxes_event::Payload::Sandbox(WatchSandboxesSandboxEvent {
+        sandbox: Some(sandbox),
+    })
+}
+
+async fn send_watch_error(
+    tx: &mpsc::Sender<Result<WatchSandboxesEvent, KubernetesDriverError>>,
+    resource: &str,
+    error: Option<watcher::Error>,
+) {
+    let message = error.map_or_else(
+        || format!("{resource} watcher stream ended unexpectedly"),
+        |err| err.to_string(),
+    );
+    let _ = tx.send(Err(KubernetesDriverError::Message(message))).await;
 }
 
 fn should_try_next_sandbox_api_version(err: &KubeError) -> bool {
@@ -2159,10 +2200,7 @@ fn validate_kube_resource_name_length(workspace: &str, name: &str) -> Result<(),
     Ok(())
 }
 
-fn is_namespace_owned_by_gateway(
-    labels: Option<&BTreeMap<String, String>>,
-    gateway_id: &str,
-) -> bool {
+fn has_gateway_labels(labels: Option<&BTreeMap<String, String>>, gateway_id: &str) -> bool {
     labels
         .and_then(|l| l.get(LABEL_MANAGED_BY))
         .is_some_and(|v| v == LABEL_MANAGED_BY_VALUE)
@@ -2318,6 +2356,235 @@ fn annotation_or_label(obj: &DynamicObject, key: &str) -> Option<String> {
 
 fn is_openshell_managed(obj: &DynamicObject) -> bool {
     annotation_or_label(obj, LABEL_MANAGED_BY).as_deref() == Some(LABEL_MANAGED_BY_VALUE)
+}
+
+async fn observe_sandbox(
+    client: &Client,
+    namespace: &str,
+    obj: DynamicObject,
+) -> Result<(String, Sandbox), String> {
+    let (name, sandbox, check) = prepare_sandbox_observation(namespace, obj)?;
+    let sandbox = match check {
+        Some(check) => check.observe(client, sandbox).await,
+        None => sandbox,
+    };
+    Ok((name, sandbox))
+}
+
+const MAX_DISK_CHECKS: usize = 8;
+
+struct WorkspaceDiskCheck {
+    sandbox_uid: String,
+    pod_name: String,
+    ready_index: usize,
+}
+
+fn prepare_sandbox_observation(
+    namespace: &str,
+    obj: DynamicObject,
+) -> Result<(String, Sandbox, Option<WorkspaceDiskCheck>), String> {
+    let workspace = !sandbox_requests_suspend(&obj)
+        && obj.data["spec"]["volumeClaimTemplates"]
+            .as_array()
+            .is_some_and(|claims| {
+                claims
+                    .iter()
+                    .any(|claim| claim["metadata"]["name"] == WORKSPACE_VOLUME_NAME)
+            });
+    let uid = obj.metadata.uid.clone();
+    let annotated_pod = obj
+        .metadata
+        .annotations
+        .as_ref()
+        .and_then(|a| a.get(SANDBOX_POD_NAME_ANNOTATION))
+        .cloned();
+    let (name, sandbox) = sandbox_from_object(namespace, obj)?;
+    let check = (|| {
+        let status = sandbox.status.as_ref()?;
+        if !workspace
+            || status.deleting
+            || status.conditions.iter().any(|c| {
+                c.status == "True"
+                    && (c.r#type == "Suspended"
+                        || (c.r#type == "Finished" && c.reason == "PodFailed"))
+            })
+        {
+            return None;
+        }
+        let ready_index = status.conditions.iter().position(|c| {
+            c.r#type == "Ready" && c.status == "False" && c.reason == "DependenciesNotReady"
+        })?;
+        let pod_name = if status.instance_id.is_empty() {
+            annotated_pod.unwrap_or_else(|| name.clone())
+        } else {
+            status.instance_id.clone()
+        };
+        Some(WorkspaceDiskCheck {
+            sandbox_uid: uid?,
+            pod_name,
+            ready_index,
+        })
+    })();
+    Ok((name, sandbox, check))
+}
+
+impl WorkspaceDiskCheck {
+    async fn observe(self, client: &Client, mut sandbox: Sandbox) -> Sandbox {
+        match tokio::time::timeout(
+            Duration::from_secs(2),
+            workspace_disk_is_missing(
+                client,
+                &sandbox.namespace,
+                &self.pod_name,
+                &self.sandbox_uid,
+            ),
+        )
+        .await
+        {
+            Ok(Ok(true)) => {
+                if let Some(status) = &mut sandbox.status {
+                    let ready = &mut status.conditions[self.ready_index];
+                    ready.reason = "WorkspaceVolumeNotFound".to_string();
+                    ready.message =
+                        "Kubernetes cannot find the cloud disk for the sandbox workspace."
+                            .to_string();
+                }
+            }
+            Ok(Ok(false)) => {}
+            // A status-less snapshot confirms existence and preserves the Gateway's
+            // durable status until an authoritative observation becomes available.
+            Ok(Err(_)) | Err(_) => sandbox.status = None,
+        }
+        sandbox
+    }
+}
+
+async fn workspace_disk_is_missing(
+    client: &Client,
+    namespace: &str,
+    pod_name: &str,
+    sandbox_uid: &str,
+) -> Result<bool, kube::Error> {
+    let pods = Api::<Pod>::namespaced(client.clone(), namespace);
+    let Some(pod) = pods.get_opt(pod_name).await? else {
+        return Ok(false);
+    };
+    let Some(pod_uid) = pod.metadata.uid.as_deref() else {
+        return Ok(false);
+    };
+    let owned_by_sandbox = pod.metadata.owner_references.iter().flatten().any(|owner| {
+        owner.kind == "Sandbox" && owner.uid == sandbox_uid && owner.controller == Some(true)
+    });
+    let awaiting_mount = pod.status.as_ref().is_some_and(|status| {
+        status.phase.as_deref() == Some("Pending")
+            && !status.conditions.iter().flatten().any(|condition| {
+                condition.type_ == "PodReadyToStartContainers" && condition.status == "True"
+            })
+            && !status
+                .init_container_statuses
+                .iter()
+                .chain(&status.container_statuses)
+                .flatten()
+                .any(|container| {
+                    container
+                        .state
+                        .as_ref()
+                        .is_some_and(|state| state.running.is_some() || state.terminated.is_some())
+                })
+    });
+    if pod.metadata.deletion_timestamp.is_some() || !owned_by_sandbox || !awaiting_mount {
+        return Ok(false);
+    }
+
+    let mut disk_volumes = pod
+        .spec
+        .iter()
+        .flat_map(|spec| spec.volumes.iter().flatten())
+        .filter(|volume| {
+            volume.persistent_volume_claim.is_some()
+                || volume.csi.is_some()
+                || volume.ephemeral.is_some()
+        });
+    // The event identifies the backing disk. Attribute it to the workspace only
+    // when its PVC is the sole candidate on the Pod.
+    if !matches!((disk_volumes.next(), disk_volumes.next()), (Some(volume), None)
+        if volume.name == WORKSPACE_VOLUME_NAME && volume.persistent_volume_claim.is_some())
+    {
+        return Ok(false);
+    }
+
+    let events = Api::<KubeEventObj>::namespaced(client.clone(), namespace)
+        .list(
+            &ListParams::default()
+                .fields(&format!("involvedObject.uid={pod_uid},reason=FailedMount")),
+        )
+        .await?;
+    Ok(repeated_workspace_disk_failure(
+        &events.items,
+        pod_uid,
+        k8s_openapi::chrono::Utc::now(),
+    ))
+}
+
+fn repeated_workspace_disk_failure(
+    events: &[KubeEventObj],
+    pod_uid: &str,
+    now: k8s_openapi::chrono::DateTime<k8s_openapi::chrono::Utc>,
+) -> bool {
+    // Kubelet backs off between mount attempts. Allow several retries while
+    // excluding unrelated failures retained for the Pod's lifetime.
+    let earliest = now - k8s_openapi::chrono::Duration::minutes(10);
+    let mut disks = HashSet::new();
+    for event in events {
+        if event.involved_object.kind.as_deref() != Some("Pod")
+            || event.involved_object.uid.as_deref() != Some(pod_uid)
+            || event.type_.as_deref() != Some("Warning")
+            || event.reason.as_deref() != Some("FailedMount")
+            || !(event.reporting_component.as_deref() == Some("kubelet")
+                || event
+                    .source
+                    .as_ref()
+                    .and_then(|source| source.component.as_deref())
+                    == Some("kubelet"))
+        {
+            continue;
+        }
+        let last_seen = event
+            .series
+            .as_ref()
+            .and_then(|series| series.last_observed_time.as_ref().map(|t| t.0))
+            .or_else(|| event.last_timestamp.as_ref().map(|t| t.0))
+            .or_else(|| event.event_time.as_ref().map(|t| t.0))
+            .or_else(|| event.first_timestamp.as_ref().map(|t| t.0))
+            .or_else(|| event.metadata.creation_timestamp.as_ref().map(|t| t.0));
+        if last_seen.is_none_or(|time| time < earliest) {
+            continue;
+        }
+        let Some(message) = event.message.as_deref() else {
+            continue;
+        };
+        if !message.contains("NodeStageVolume") || !message.contains("code = NotFound") {
+            continue;
+        }
+        let Some(disk) = message
+            .split_once("AttachDisk: csi can't find disk:")
+            .and_then(|(_, tail)| tail.split_whitespace().next())
+        else {
+            continue;
+        };
+        if event.count.unwrap_or_default() >= 2
+            || event
+                .series
+                .as_ref()
+                .and_then(|series| series.count)
+                .unwrap_or_default()
+                >= 2
+            || !disks.insert(disk)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Returns `(kube_resource_name, DriverSandbox)`.
@@ -3315,12 +3582,10 @@ fn apply_workspace_persistence(
         let copy_cmd = format!(
             "if [ ! -f {WORKSPACE_INIT_MOUNT_PATH}/{WORKSPACE_SENTINEL} ]; then \
                if [ -d {WORKSPACE_MOUNT_PATH} ]; then \
-                 tmp=$(mktemp) && rm -f \"$tmp\" && \
-                   (cd {WORKSPACE_MOUNT_PATH} && find . -mindepth 1 -maxdepth 1 -exec tar --owner={sandbox_uid} --group={sandbox_gid} --numeric-owner -cf \"$tmp\" {{}} +) && \
-                   if [ -f \"$tmp\" ]; then \
-                     tar -C {WORKSPACE_INIT_MOUNT_PATH} --numeric-owner --no-same-permissions --touch -xf \"$tmp\" && \
-                     rm -f \"$tmp\"; \
-                   fi; \
+                 tmp=$(mktemp -d) && trap 'rm -rf \"$tmp\"' 0 && \
+                   (cd {WORKSPACE_MOUNT_PATH} && find . -mindepth 1 -maxdepth 1 -print0 > \"$tmp/entries\" && \
+                     tar --owner={sandbox_uid} --group={sandbox_gid} --numeric-owner -cf \"$tmp/archive\" --null -T \"$tmp/entries\") && \
+                   tar -C {WORKSPACE_INIT_MOUNT_PATH} --numeric-owner --no-same-permissions --touch -xf \"$tmp/archive\"; \
                fi && \
                touch {WORKSPACE_INIT_MOUNT_PATH}/{WORKSPACE_SENTINEL}; \
              fi"
@@ -4414,7 +4679,9 @@ fn current_sandbox_conditions(obj: &DynamicObject) -> impl Iterator<Item = &serd
     let stopping = sandbox_requests_suspend(obj);
     sandbox_conditions(obj).filter(move |condition| {
         let suspended = condition["type"] == SANDBOX_SUSPENDED_CONDITION;
-        if !suspended && condition["type"] != "Ready" {
+        // A failed Pod can belong to the generation before a restart.
+        let pod_failed = condition["type"] == "Finished" && condition["reason"] == "PodFailed";
+        if !suspended && !pod_failed && condition["type"] != "Ready" {
             return true;
         }
         if (suspended && !stopping)
@@ -4953,6 +5220,23 @@ mod tests {
     }
 
     #[test]
+    fn sandbox_create_distinguishes_unconfirmed_posts_from_api_rejections() {
+        for http_code in [408, 500, 504] {
+            let error = KubernetesDriverError::from_create_error(kube_api_error(http_code, "test"));
+            let status = tonic::Status::from(openshell_core::ComputeDriverError::from(error));
+            assert_eq!(status.code(), tonic::Code::Unavailable);
+        }
+        for (http_code, expected) in [
+            (409, tonic::Code::AlreadyExists),
+            (422, tonic::Code::Internal),
+        ] {
+            let error = KubernetesDriverError::from_create_error(kube_api_error(http_code, "test"));
+            let status = tonic::Status::from(openshell_core::ComputeDriverError::from(error));
+            assert_eq!(status.code(), expected);
+        }
+    }
+
+    #[test]
     fn managed_runner_startup_command_is_preserved_as_argv() {
         let spec = SandboxSpec {
             command: vec![
@@ -5149,6 +5433,35 @@ mod tests {
     }
 
     #[test]
+    fn resumed_sandbox_ignores_previous_pod_failure() {
+        let resource = ApiResource::from_gvk(&GroupVersionKind::gvk(
+            SANDBOX_GROUP,
+            SANDBOX_VERSION_V1BETA1,
+            SANDBOX_KIND,
+        ));
+        let mut sandbox = DynamicObject::new("sandbox", &resource);
+        sandbox.metadata.generation = Some(3);
+        sandbox.data = serde_json::json!({
+            "spec": {"operatingMode": "Running"},
+            "status": {"conditions": [
+                {"type": "Ready", "status": "True", "observedGeneration": 3},
+                {"type": "Finished", "status": "True", "reason": "PodFailed", "observedGeneration": 1}
+            ]}
+        });
+        let conditions = status_from_object(&sandbox).unwrap().conditions;
+        assert!(conditions.iter().any(|c| c.r#type == "Ready"));
+        assert!(!conditions.iter().any(|c| c.reason == "PodFailed"));
+        sandbox.data["status"]["conditions"][1]["observedGeneration"] = 3.into();
+        assert!(
+            status_from_object(&sandbox)
+                .unwrap()
+                .conditions
+                .iter()
+                .any(|c| c.reason == "PodFailed")
+        );
+    }
+
+    #[test]
     fn stop_resume_twice_ignores_retained_conditions() {
         let resource = ApiResource::from_gvk(&GroupVersionKind::gvk(
             SANDBOX_GROUP,
@@ -5272,6 +5585,490 @@ mod tests {
                 ..KubernetesComputeConfig::default()
             },
             operator_allowlist: None,
+        }
+    }
+
+    fn disk_test_sandbox() -> serde_json::Value {
+        serde_json::json!({
+            "apiVersion": "agents.x-k8s.io/v1beta1",
+            "kind": "Sandbox",
+            "metadata": {"name": "runner", "namespace": "default", "uid": "sandbox-uid", "labels": {
+                (LABEL_MANAGED_BY): LABEL_MANAGED_BY_VALUE,
+                (LABEL_SANDBOX_NAME): "runner",
+                (LABEL_SANDBOX_ID): "runner-id",
+                (LABEL_SANDBOX_WORKSPACE): "default"
+            }},
+            "spec": {"operatingMode": "Running", "volumeClaimTemplates": [{"metadata": {"name": "workspace"}}]},
+            "status": {"agentPod": "runner", "conditions": [{
+                "type": "Ready", "status": "False", "reason": "DependenciesNotReady"
+            }]}
+        })
+    }
+
+    fn disk_test_pod(uid: &str) -> serde_json::Value {
+        serde_json::json!({
+            "metadata": {"name": "runner", "namespace": "default", "uid": uid,
+                "ownerReferences": [{"apiVersion": "agents.x-k8s.io/v1beta1", "kind": "Sandbox",
+                    "uid": "sandbox-uid", "name": "runner", "controller": true}]},
+            "spec": {"containers": [], "volumes": [{"name": "workspace",
+                "persistentVolumeClaim": {"claimName": "workspace-runner"}}]},
+            "status": {"phase": "Pending", "conditions": [{"type": "PodReadyToStartContainers", "status": "False"}]}
+        })
+    }
+
+    fn mount_event(uid: &str, disk: &str, count: i32, age_seconds: i64) -> serde_json::Value {
+        let timestamp =
+            k8s_openapi::chrono::Utc::now() - k8s_openapi::chrono::Duration::seconds(age_seconds);
+        serde_json::json!({
+            "metadata": {"name": "mount-event"},
+            "involvedObject": {"kind": "Pod", "name": "runner", "uid": uid},
+            "source": {"component": "kubelet"}, "type": "Warning", "reason": "FailedMount",
+            "message": format!("NodeStageVolume: rpc error: code = NotFound desc = AttachDisk: csi can't find disk: {disk}"),
+            "count": count, "lastTimestamp": timestamp
+        })
+    }
+
+    fn disk_test_driver(client: Client) -> KubernetesComputeDriver {
+        KubernetesComputeDriver {
+            client: client.clone(),
+            watch_client: client,
+            sandbox_api_version: Arc::new(OnceCell::new_with(Some("v1beta1"))),
+            config: KubernetesComputeConfig::default(),
+            operator_allowlist: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_credential_patch_preserves_active_token_and_retry_commits_once() {
+        use serde_json::{Value, json};
+        let legacy = "moi-runner-sandbox-uid";
+        let mut runner = disk_test_sandbox();
+        runner["metadata"]["resourceVersion"] = json!("1");
+        runner["metadata"]["annotations"] = json!({(START_CREDENTIAL_GENERATION): "1"});
+        runner["spec"]["operatingMode"] = json!("Suspended");
+        let mut env = vec![json!({"name": "ASTRA_EDGE_ID", "value": "runner"})];
+        for name in openshell_core::sandbox_env::MOI_RUNNER_CREDENTIAL_NAMES {
+            env.push(
+                json!({"name":name,"valueFrom":{"secretKeyRef":{"name":legacy,"key":"token"}}}),
+            );
+        }
+        runner["spec"]["podTemplate"]["spec"]["containers"] = json!([{"name":"runner","env":env}]);
+        let original = json!({"metadata":{"name":legacy,"ownerReferences":[{
+            "kind":"Sandbox","apiVersion":"agents.x-k8s.io/v1beta1","name":"runner","uid":"sandbox-uid"
+        }],"annotations":{(START_CREDENTIAL_GENERATION):"1"}},"data":{"token":"b2xk"}});
+        let secrets = BTreeMap::from([(legacy.to_string(), original.clone())]);
+        let state = Arc::new(std::sync::Mutex::new((runner, secrets, true)));
+        let service = tower::service_fn({
+            let state = state.clone();
+            move |request: http::Request<kube::client::Body>| {
+                let state = state.clone();
+                async move {
+                    let (parts, body) = request.into_parts();
+                    let body = body.collect_bytes().await.unwrap();
+                    let input: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    let mut state = state.lock().unwrap();
+                    let (runner, secrets, fail_patch) = &mut *state;
+                    let conflict = || {
+                        (
+                            409,
+                            json!({"status":"Failure","message":"conflict","reason":"Conflict","code":409}),
+                        )
+                    };
+                    let (code, body) = match (
+                        parts.method.as_str(),
+                        parts.uri.path().rsplit('/').next().unwrap(),
+                    ) {
+                        ("GET", "sandboxes") => (200, json!({"metadata":{},"items":[runner]})),
+                        ("POST", "secrets") => {
+                            let key = input["metadata"]["name"].as_str().unwrap();
+                            if secrets.contains_key(key) {
+                                conflict()
+                            } else {
+                                secrets.insert(key.to_string(), input.clone());
+                                (201, input)
+                            }
+                        }
+                        ("GET", key) if secrets.contains_key(key) => (200, secrets[key].clone()),
+                        ("PATCH", "runner") if std::mem::take(fail_patch) => conflict(),
+                        ("PATCH", "runner") => {
+                            runner["spec"]["podTemplate"] = input["spec"]["podTemplate"].clone();
+                            runner["metadata"]["annotations"] =
+                                input["metadata"]["annotations"].clone();
+                            (200, runner.clone())
+                        }
+                        _ => panic!("unexpected mock request"),
+                    };
+                    Ok::<_, std::io::Error>(
+                        http::Response::builder()
+                            .status(code)
+                            .body(kube::client::Body::from(body.to_string().into_bytes()))
+                            .unwrap(),
+                    )
+                }
+            }
+        });
+        let driver = disk_test_driver(Client::new(service, "default"));
+        driver
+            .prepare_sandbox_start("runner-id", 1, "old".into())
+            .await
+            .unwrap();
+        assert!(
+            driver
+                .prepare_sandbox_start("runner-id", 2, "new".into())
+                .await
+                .is_err()
+        );
+        {
+            let state = state.lock().unwrap();
+            assert_eq!(
+                state.0["metadata"]["annotations"][START_CREDENTIAL_GENERATION],
+                "1"
+            );
+            assert_eq!(state.1[legacy], original);
+        }
+        for _ in 0..2 {
+            driver
+                .prepare_sandbox_start("runner-id", 2, "new".into())
+                .await
+                .unwrap();
+        }
+        assert!(
+            driver
+                .prepare_sandbox_start("runner-id", 2, "different".into())
+                .await
+                .is_err()
+        );
+        assert!(
+            driver
+                .prepare_sandbox_start("runner-id", 1, "old".into())
+                .await
+                .is_err()
+        );
+        let state = state.lock().unwrap();
+        let name = state.0["spec"]["podTemplate"]["spec"]["containers"][0]["env"][1]["valueFrom"]["secretKeyRef"]["name"].as_str().unwrap();
+        assert_ne!(name, legacy);
+        assert_eq!(state.1[name]["data"]["token"], "bmV3");
+    }
+
+    #[tokio::test]
+    async fn sandbox_inventory_reports_repeated_missing_disk_for_current_pod() {
+        use serde_json::json;
+        let once = mount_event("current-pod", "disk-a", 1, 5);
+        let mut second = once.clone();
+        second["metadata"]["name"] = json!("second-event");
+        let mut unrelated = once.clone();
+        unrelated["message"] = json!("AttachDisk timed out");
+        unrelated["count"] = json!(8);
+        for (events, expected) in [
+            (
+                vec![mount_event("current-pod", "disk-a", 2, 5)],
+                "WorkspaceVolumeNotFound",
+            ),
+            (vec![once.clone(), second], "WorkspaceVolumeNotFound"),
+            (vec![once.clone()], "DependenciesNotReady"),
+            (
+                vec![once.clone(), mount_event("current-pod", "disk-b", 1, 5)],
+                "DependenciesNotReady",
+            ),
+            (
+                vec![once, mount_event("current-pod", "disk-a", 1, 3600)],
+                "DependenciesNotReady",
+            ),
+            (
+                vec![mount_event("previous-pod", "disk-a", 8, 5)],
+                "DependenciesNotReady",
+            ),
+            (vec![unrelated], "DependenciesNotReady"),
+        ] {
+            let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
+                let body = match request.uri().path().rsplit('/').next() {
+                    Some("sandboxes") => json!({"metadata": {}, "items": [disk_test_sandbox()]}),
+                    Some("runner") => disk_test_pod("current-pod"),
+                    Some("events") => json!({"metadata": {}, "items": events}),
+                    _ => panic!("unexpected Kubernetes request: {request:?}"),
+                };
+                async move {
+                    Ok::<_, std::io::Error>(http::Response::new(kube::client::Body::from(
+                        body.to_string().into_bytes(),
+                    )))
+                }
+            });
+            let driver = disk_test_driver(Client::new(service, "default"));
+            let sandboxes = driver.list_sandboxes().await.unwrap();
+            let sandbox = sandboxes
+                .iter()
+                .find(|sandbox| sandbox.id == "runner-id")
+                .unwrap();
+            assert_eq!(
+                sandbox.status.as_ref().unwrap().conditions[0].reason,
+                expected
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn disk_read_failure_preserves_inventory_until_a_replacement_pod_is_observed() {
+        use serde_json::json;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let stage = Arc::new(AtomicUsize::new(0));
+        let service = tower::service_fn({
+            let stage = stage.clone();
+            move |request: http::Request<kube::client::Body>| {
+                let stage = stage.load(Ordering::SeqCst);
+                let (code, body) = match request.uri().path().rsplit('/').next() {
+                    Some("sandboxes") => {
+                        (200, json!({"metadata": {}, "items": [disk_test_sandbox()]}))
+                    }
+                    Some("runner") => (
+                        200,
+                        disk_test_pod(if stage == 2 {
+                            "replacement"
+                        } else {
+                            "current-pod"
+                        }),
+                    ),
+                    Some("events") if stage == 1 => (
+                        503,
+                        json!({"status":"Failure","message":"temporarily unavailable","reason":"ServiceUnavailable","code":503}),
+                    ),
+                    Some("events") => (
+                        200,
+                        json!({"metadata": {}, "items": [mount_event("current-pod","disk-a",2,1)]}),
+                    ),
+                    _ => panic!("unexpected Kubernetes request: {request:?}"),
+                };
+                async move {
+                    Ok::<_, std::io::Error>(
+                        http::Response::builder()
+                            .status(code)
+                            .body(kube::client::Body::from(body.to_string().into_bytes()))
+                            .unwrap(),
+                    )
+                }
+            }
+        });
+        let driver = disk_test_driver(Client::new(service, "default"));
+        for (step, expected) in [
+            Some("WorkspaceVolumeNotFound"),
+            None,
+            Some("DependenciesNotReady"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            stage.store(step, Ordering::SeqCst);
+            let sandbox = driver.get_sandbox("runner-id").await.unwrap().unwrap();
+            assert_eq!(sandbox.id, "runner-id");
+            assert_eq!(
+                sandbox
+                    .status
+                    .as_ref()
+                    .map(|s| s.conditions[0].reason.as_str()),
+                expected
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn watch_delivers_ready_sandbox_while_another_mount_check_is_pending() {
+        use serde_json::json;
+        let service = tower::service_fn(
+            move |request: http::Request<kube::client::Body>| async move {
+                if request.uri().path().ends_with("/sandboxes")
+                    && !request
+                        .uri()
+                        .query()
+                        .unwrap_or_default()
+                        .contains("watch=true")
+                {
+                    let mut ready = disk_test_sandbox();
+                    ready["metadata"]["name"] = json!("healthy");
+                    ready["metadata"]["labels"][LABEL_SANDBOX_ID] = json!("healthy-id");
+                    ready["status"]["conditions"][0] =
+                        json!({"type":"Ready","status":"True","reason":"Ready"});
+                    let list = json!({"metadata":{"resourceVersion":"1"},"items":[disk_test_sandbox(),ready]});
+                    return Ok::<_, std::io::Error>(http::Response::new(kube::client::Body::from(
+                        list.to_string().into_bytes(),
+                    )));
+                }
+                futures::future::pending().await
+            },
+        );
+        let driver = disk_test_driver(Client::new(service, "default"));
+        let mut watch = driver.watch_sandboxes().await.unwrap();
+        let update = tokio::time::timeout(Duration::from_secs(5), watch.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let Some(watch_sandboxes_event::Payload::Sandbox(update)) = update.payload else {
+            panic!("expected sandbox update");
+        };
+        assert_eq!(update.sandbox.unwrap().id, "healthy-id");
+    }
+
+    #[tokio::test]
+    async fn newer_watch_observation_cancels_pending_disk_check() {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let (cancelled, observed_cancel) = tokio::sync::oneshot::channel::<()>();
+        let mut cancelled = Some(cancelled);
+        let service = tower::service_fn({
+            let started = started.clone();
+            move |_request: http::Request<kube::client::Body>| {
+                let started = started.clone();
+                let cancelled = cancelled.take().expect("one Pod lookup");
+                async move {
+                    started.notify_one();
+                    let result = futures::future::pending::<
+                        Result<http::Response<kube::client::Body>, std::io::Error>,
+                    >()
+                    .await;
+                    drop(cancelled);
+                    result
+                }
+            }
+        });
+        let driver = disk_test_driver(Client::new(service, "default"));
+        let (tx, rx) = mpsc::channel(2);
+        let mut watch = driver.sandbox_watch_stream(ReceiverStream::new(rx).boxed(), None);
+        let obj: DynamicObject = serde_json::from_value(disk_test_sandbox()).unwrap();
+        tx.send(Ok(Event::Applied(obj.clone()))).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), started.notified())
+            .await
+            .unwrap();
+        tx.send(Ok(Event::Deleted(obj))).await.unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(5), watch.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(event.payload, Some(watch_sandboxes_event::Payload::Deleted(deleted)) if deleted.sandbox_id == "runner-id")
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), observed_cancel)
+                .await
+                .unwrap()
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn sandbox_delete_checks_original_identity_after_conflict() {
+        use serde_json::json;
+        use std::sync::Mutex;
+
+        let sandbox = |uid: Option<&str>, version: &str| {
+            json!({
+                "apiVersion": "agents.x-k8s.io/v1beta1",
+                "kind": "Sandbox",
+                "metadata": {
+                    "name": "runner-example",
+                    "namespace": "default",
+                    "uid": uid,
+                    "resourceVersion": version,
+                    "labels": {
+                        (LABEL_MANAGED_BY): LABEL_MANAGED_BY_VALUE,
+                        (LABEL_GATEWAY_ID): crate::config::DEFAULT_GATEWAY_ID,
+                        (LABEL_SANDBOX_ID): "sandbox-id",
+                    }
+                }
+            })
+        };
+        let original = move |version| sandbox(Some("original-uid"), version);
+        let status = |code, reason| {
+            json!({
+                "apiVersion": "v1", "kind": "Status", "status": if code == 200 { "Success" } else { "Failure" },
+                "code": code, "reason": reason, "message": reason
+            })
+        };
+        let read = |object| (None, 200, object);
+        let conflict = |version| (Some(version), 409, status(409, "Conflict"));
+        let retry = || (Some("42"), 200, status(200, "Success"));
+        let mut cases = vec![
+            (vec![read(original("42")), retry()], Ok(true)),
+            (
+                vec![read(original("42")), conflict("42"), read(original("43"))],
+                Err(()),
+            ),
+            (
+                vec![
+                    read(original("42")),
+                    conflict("42"),
+                    read(sandbox(Some("replacement-uid"), "43")),
+                ],
+                Ok(false),
+            ),
+            (vec![read(original("41"))], Err(())),
+            (
+                vec![read(sandbox(Some("replacement-uid"), "42"))],
+                Ok(false),
+            ),
+            (vec![read(sandbox(None, "42"))], Err(())),
+            (vec![(None, 404, status(404, "NotFound"))], Ok(false)),
+            (vec![(None, 500, status(500, "InternalError"))], Err(())),
+        ];
+        for key in [LABEL_GATEWAY_ID, LABEL_SANDBOX_ID, LABEL_MANAGED_BY] {
+            let mut changed = original("42");
+            changed["metadata"]["labels"][key] = json!("other");
+            cases.push((vec![read(changed)], Err(())));
+        }
+
+        for (steps, expected) in cases {
+            // Script the requests after LIST. A version denotes a conditional
+            // DELETE, and None denotes a read-back of the named Sandbox.
+            let requests = Arc::new(Mutex::new(std::iter::once(conflict("41")).chain(steps)));
+            let api_requests = Arc::clone(&requests);
+            let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
+                let api_requests = Arc::clone(&api_requests);
+                async move {
+                    let (parts, body) = request.into_parts();
+                    let path = parts.uri.path();
+                    let (code, body) = if path.ends_with("/sandboxes") {
+                        assert_eq!(parts.method, http::Method::GET);
+                        (200, json!({"metadata": {}, "items": [original("41")]}))
+                    } else {
+                        assert!(path.ends_with("/namespaces/default/sandboxes/runner-example"));
+                        let (version, code, response) = api_requests
+                            .lock()
+                            .unwrap()
+                            .next()
+                            .expect("unexpected Kubernetes request");
+                        if let Some(version) = version {
+                            assert_eq!(parts.method, http::Method::DELETE);
+                            let body = body.collect_bytes().await.unwrap();
+                            let params: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                            assert_eq!(params["preconditions"]["uid"], "original-uid");
+                            assert_eq!(params["preconditions"]["resourceVersion"], version);
+                        } else {
+                            assert_eq!(parts.method, http::Method::GET);
+                        }
+                        (code, response)
+                    };
+                    Ok::<_, std::io::Error>(
+                        http::Response::builder()
+                            .status(code)
+                            .header("content-type", "application/json")
+                            .body(kube::client::Body::from(body.to_string().into_bytes()))
+                            .unwrap(),
+                    )
+                }
+            });
+            let client = Client::new(service, "default");
+            let driver = KubernetesComputeDriver {
+                client: client.clone(),
+                watch_client: client,
+                sandbox_api_version: Arc::new(OnceCell::new_with(Some("v1beta1"))),
+                config: KubernetesComputeConfig::default(),
+                operator_allowlist: None,
+            };
+
+            let result = driver.delete_sandbox("sandbox-id").await;
+            assert_eq!(result.map_err(|_| ()), expected);
+            assert!(
+                requests.lock().unwrap().next().is_none(),
+                "missing Kubernetes request"
+            );
         }
     }
 
@@ -7340,6 +8137,54 @@ mod tests {
         );
     }
 
+    // GNU find splits -exec ... {} + at its argument budget. Use empty files
+    // with long names to cross that boundary without a large data fixture.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn workspace_init_copies_every_batch_before_marking_the_volume() {
+        use std::fs;
+        use std::os::unix::fs::MetadataExt;
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        let volume = root.path().join("volume");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&volume).unwrap();
+        let owner = fs::metadata(&source).unwrap();
+        let mut template =
+            serde_json::json!({"spec":{"containers":[{"name":"agent","image":"test"}]}});
+        apply_workspace_persistence(&mut template, "test", "Always", owner.uid(), owner.gid());
+        let script = template["spec"]["initContainers"][0]["command"][2]
+            .as_str()
+            .unwrap()
+            .replace(WORKSPACE_INIT_MOUNT_PATH, "./volume")
+            .replace(WORKSPACE_MOUNT_PATH, "./source");
+        let run = || {
+            std::process::Command::new("sh")
+                .args(["-c", &script])
+                .current_dir(root.path())
+                .status()
+                .unwrap()
+                .success()
+        };
+        let suffix = "x".repeat(230);
+        for i in 0..600 {
+            fs::write(source.join(format!("{i}-{suffix}")), []).unwrap();
+        }
+        fs::create_dir(source.join(".hidden")).unwrap();
+        fs::write(source.join(".hidden/-line\nbreak"), "seed").unwrap();
+        assert!(run());
+        for entry in fs::read_dir(&source).unwrap() {
+            let name = entry.unwrap().file_name();
+            assert!(volume.join(&name).exists(), "missing {name:?}");
+        }
+        let nested = volume.join(".hidden/-line\nbreak");
+        assert_eq!(fs::read_to_string(&nested).unwrap(), "seed");
+        assert!(volume.join(WORKSPACE_SENTINEL).exists());
+        fs::write(&nested, "user data").unwrap();
+        assert!(run());
+        assert_eq!(fs::read_to_string(&nested).unwrap(), "user data");
+    }
+
     #[test]
     fn workspace_init_command_checks_sentinel() {
         let mut pod_template = serde_json::json!({
@@ -8633,13 +9478,13 @@ mod tests {
             ),
             (LABEL_GATEWAY_ID.to_string(), "gw-1".to_string()),
         ]);
-        assert!(is_namespace_owned_by_gateway(Some(&labels), "gw-1"));
+        assert!(has_gateway_labels(Some(&labels), "gw-1"));
     }
 
     #[test]
     fn namespace_not_owned_missing_managed_by() {
         let labels = BTreeMap::from([(LABEL_GATEWAY_ID.to_string(), "gw-1".to_string())]);
-        assert!(!is_namespace_owned_by_gateway(Some(&labels), "gw-1"));
+        assert!(!has_gateway_labels(Some(&labels), "gw-1"));
     }
 
     #[test]
@@ -8651,12 +9496,12 @@ mod tests {
             ),
             (LABEL_GATEWAY_ID.to_string(), "gw-other".to_string()),
         ]);
-        assert!(!is_namespace_owned_by_gateway(Some(&labels), "gw-1"));
+        assert!(!has_gateway_labels(Some(&labels), "gw-1"));
     }
 
     #[test]
     fn namespace_not_owned_no_labels() {
-        assert!(!is_namespace_owned_by_gateway(None, "gw-1"));
+        assert!(!has_gateway_labels(None, "gw-1"));
     }
 
     #[test]

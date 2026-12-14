@@ -253,6 +253,10 @@ The gateway API is organized around platform objects and operational streams:
 | Inference | Set gateway-level model/provider config and resolve sandbox route bundles. |
 | Observability | Push sandbox logs, stream sandbox status and logs to clients. |
 
+The gateway reports a failed Kubernetes sandbox Pod as an error when the
+controller marks it finished with `PodFailed`. A simultaneous waiting-for-ready
+condition does not override the terminal result.
+
 Domain objects use shared metadata: stable server-generated IDs, human-readable
 names, creation timestamps, and labels. Crate-level details live in
 `crates/openshell-core/README.md`.
@@ -364,6 +368,11 @@ directly from the `WriteResult` returned by `put_if`, which carries the
 assigned `resource_version`, `created_at_ms`, and `updated_at_ms`. This
 eliminates a read-after-write round trip and the race window that would come
 with it.
+
+When Kubernetes cannot confirm a create, the gateway keeps the original
+sandbox record for bootstrap and client readback. Reconciliation uses the
+original sandbox ID to update an existing workload or to prune the record
+once the grace period has elapsed and the driver confirms absence.
 
 **Updates.** The `update_message_cas` helper makes a single CAS attempt: it
 fetches the current object, applies a mutation closure, and writes with a

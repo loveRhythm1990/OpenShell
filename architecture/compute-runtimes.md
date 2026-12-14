@@ -407,6 +407,11 @@ sandbox CR watchers from namespace-scoped `Api::namespaced` to cluster-wide
 cluster. K8s Events are not watched in cluster-wide mode — the cluster-wide
 watcher emits only sandbox CR changes, not platform events.
 
+In both modes the driver checks potential workspace mount failures concurrently
+with the watch stream. A newer CR observation supersedes a pending check for
+the same sandbox. An inconclusive Kubernetes read yields a snapshot with the
+sandbox identity and no status, so the gateway retains its last observation.
+
 ### SA Token Authentication
 
 The gateway's `K8sServiceAccountAuthenticator` adapts its `NamespaceValidator`
