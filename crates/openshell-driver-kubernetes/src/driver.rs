@@ -1896,62 +1896,88 @@ impl KubernetesComputeDriver {
         let delete_api = self
             .supported_agent_sandbox_api(self.client.clone(), &obj_namespace)
             .await?;
-        let original_uid = preconditions.uid.clone();
-        let dp = DeleteParams::default().preconditions(preconditions);
-        match tokio::time::timeout(KUBE_API_TIMEOUT, delete_api.api.delete(&kube_name, &dp)).await {
-            Ok(Ok(_response)) => {
-                info!(sandbox_id = %sandbox_id, namespace = %obj_namespace, "Sandbox deleted from Kubernetes");
-                Ok(true)
-            }
-            Ok(Err(KubeError::Api(err))) if err.code == 404 => {
-                debug!(sandbox_id = %sandbox_id, "Sandbox not found in Kubernetes (already deleted)");
-                Ok(false)
-            }
-            Ok(Err(KubeError::Api(err))) if err.code == 409 => {
-                // A controller update can invalidate the resourceVersion
-                // precondition without deleting the original CR. Ok(false)
-                // tells the Gateway it can remove the sandbox record.
-                match tokio::time::timeout(KUBE_API_TIMEOUT, delete_api.api.get_opt(&kube_name))
-                    .await
-                {
-                    Ok(Ok(None)) => Ok(false),
-                    Ok(Ok(Some(current)))
-                        if matches!(
-                            (original_uid.as_deref(), current.metadata.uid.as_deref()),
-                            (Some(original), Some(observed)) if original != observed
-                        ) =>
-                    {
-                        Ok(false)
-                    }
-                    Ok(Ok(Some(_))) => Err(format!(
-                        "delete conflict for Kubernetes sandbox {kube_name}: {err}"
-                    )),
-                    Ok(Err(probe_err)) => Err(format!(
-                        "failed to confirm Kubernetes sandbox {kube_name} absence after delete conflict: {probe_err}"
-                    )),
-                    Err(_) => Err(format!(
-                        "timed out confirming Kubernetes sandbox {kube_name} absence after delete conflict"
-                    )),
+        let mut preconditions = preconditions;
+        let deadline = tokio::time::Instant::now() + KUBE_API_TIMEOUT;
+        let mut can_retry = true;
+        loop {
+            let params = DeleteParams::default().preconditions(preconditions.clone());
+            match tokio::time::timeout_at(deadline, delete_api.api.delete(&kube_name, &params))
+                .await
+            {
+                Ok(Ok(_response)) => {
+                    info!(sandbox_id = %sandbox_id, namespace = %obj_namespace, "Sandbox deleted from Kubernetes");
+                    return Ok(true);
                 }
-            }
-            Ok(Err(err)) => {
-                warn!(
-                    sandbox_id = %sandbox_id,
-                    error = %err,
-                    "Failed to delete sandbox from Kubernetes"
-                );
-                Err(err.to_string())
-            }
-            Err(_elapsed) => {
-                warn!(
-                    sandbox_id = %sandbox_id,
-                    timeout_secs = KUBE_API_TIMEOUT.as_secs(),
-                    "Timed out deleting sandbox from Kubernetes"
-                );
-                Err(format!(
-                    "timed out after {}s waiting for Kubernetes API",
-                    KUBE_API_TIMEOUT.as_secs()
-                ))
+                Ok(Err(KubeError::Api(err))) if err.code == 404 => {
+                    debug!(sandbox_id = %sandbox_id, "Sandbox not found in Kubernetes (already deleted)");
+                    return Ok(false);
+                }
+                Ok(Err(KubeError::Api(err))) if err.code == 409 => {
+                    // Recheck the object's identity before retrying. A controller
+                    // can update its status between the list and the DELETE.
+                    let current = match tokio::time::timeout_at(
+                        deadline,
+                        delete_api.api.get_opt(&kube_name),
+                    )
+                    .await
+                    {
+                        Ok(Ok(Some(current))) => current,
+                        Ok(Ok(None)) => return Ok(false),
+                        Ok(Err(probe_err)) => {
+                            return Err(format!(
+                                "failed to confirm Kubernetes sandbox {kube_name} absence after delete conflict: {probe_err}"
+                            ));
+                        }
+                        Err(_) => {
+                            return Err(format!(
+                                "timed out confirming Kubernetes sandbox {kube_name} absence after delete conflict"
+                            ));
+                        }
+                    };
+                    if let (Some(original), Some(observed)) = (
+                        preconditions.uid.as_deref(),
+                        current.metadata.uid.as_deref(),
+                    ) {
+                        if original != observed {
+                            return Ok(false);
+                        }
+                        // Allow one retry, within the same deadline, only when
+                        // a fresh version can replace the stale precondition.
+                        if can_retry
+                            && let (Some(old), Some(fresh)) = (
+                                &preconditions.resource_version,
+                                current.metadata.resource_version,
+                            )
+                            && old != &fresh
+                        {
+                            preconditions.resource_version = Some(fresh);
+                            can_retry = false;
+                            continue;
+                        }
+                    }
+                    return Err(format!(
+                        "delete conflict for Kubernetes sandbox {kube_name}: {err}"
+                    ));
+                }
+                Ok(Err(err)) => {
+                    warn!(
+                        sandbox_id = %sandbox_id,
+                        error = %err,
+                        "Failed to delete sandbox from Kubernetes"
+                    );
+                    return Err(err.to_string());
+                }
+                Err(_elapsed) => {
+                    warn!(
+                        sandbox_id = %sandbox_id,
+                        timeout_secs = KUBE_API_TIMEOUT.as_secs(),
+                        "Timed out deleting sandbox from Kubernetes"
+                    );
+                    return Err(format!(
+                        "timed out after {}s waiting for Kubernetes API",
+                        KUBE_API_TIMEOUT.as_secs()
+                    ));
+                }
             }
         }
     }
@@ -5931,18 +5957,21 @@ mod tests {
     #[tokio::test]
     async fn sandbox_delete_checks_original_identity_after_conflict() {
         use serde_json::json;
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
-        for (status, observed_uid, expect_absent) in [
-            (200, Some("original-uid"), false),
-            (200, Some("replacement-uid"), true),
-            (404, None, true),
-            (500, None, false),
+        for (status, observed_uid, observed_version, retry_status, expected) in [
+            (200, Some("original-uid"), "42", Some(200), Ok(true)),
+            (200, Some("original-uid"), "42", Some(409), Err(())),
+            (200, Some("original-uid"), "41", None, Err(())),
+            (200, Some("replacement-uid"), "42", None, Ok(false)),
+            (200, None, "42", None, Err(())),
+            (404, None, "", None, Ok(false)),
+            (500, None, "", None, Err(())),
         ] {
-            let rechecked = Arc::new(AtomicBool::new(false));
-            let api_rechecked = Arc::clone(&rechecked);
+            let rechecks = Arc::new(AtomicUsize::new(0));
+            let api_rechecks = Arc::clone(&rechecks);
             let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
-                let api_rechecked = Arc::clone(&api_rechecked);
+                let api_rechecks = Arc::clone(&api_rechecks);
                 async move {
                     let sandbox = |uid, version| {
                         json!({
@@ -5958,29 +5987,51 @@ mod tests {
                     };
                     let status_body = |code, reason| {
                         json!({
-                            "apiVersion": "v1", "kind": "Status", "status": "Failure",
+                            "apiVersion": "v1", "kind": "Status", "status": if code == 200 { "Success" } else { "Failure" },
                             "code": code, "reason": reason, "message": reason
                         })
                     };
-                    let path = request.uri().path();
-                    let (code, body) = match (request.method(), path.rsplit('/').next()) {
+                    let (parts, body) = request.into_parts();
+                    let path = parts.uri.path();
+                    let (code, body) = match (&parts.method, path.rsplit('/').next()) {
                         (&http::Method::GET, Some("sandboxes")) => (
                             200,
-                            json!({"metadata": {}, "items": [sandbox("original-uid", "41")]}),
+                            json!({"metadata": {}, "items": [sandbox(Some("original-uid"), "41")]}),
                         ),
                         (&http::Method::DELETE, Some("runner-example")) => {
-                            (409, status_body(409, "Conflict"))
+                            let body = body.collect_bytes().await.unwrap();
+                            let params: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                            assert_eq!(params["preconditions"]["uid"], "original-uid");
+                            match api_rechecks.load(Ordering::Relaxed) {
+                                0 => {
+                                    assert_eq!(params["preconditions"]["resourceVersion"], "41");
+                                    (409, status_body(409, "Conflict"))
+                                }
+                                1 => {
+                                    assert_eq!(params["preconditions"]["resourceVersion"], "42");
+                                    match retry_status
+                                        .expect("deletion must not retry for this read-back")
+                                    {
+                                        200 => (200, status_body(200, "Success")),
+                                        _ => (409, status_body(409, "Conflict")),
+                                    }
+                                }
+                                _ => panic!("exceeded the bounded delete retry"),
+                            }
                         }
                         (&http::Method::GET, Some("runner-example")) => {
-                            api_rechecked.store(true, Ordering::Relaxed);
-                            let body = match observed_uid {
-                                Some(uid) => sandbox(uid, "42"),
-                                None if status == 404 => status_body(404, "NotFound"),
-                                None => status_body(500, "InternalError"),
+                            let read = api_rechecks.fetch_add(1, Ordering::Relaxed);
+                            let body = match status {
+                                200 => sandbox(
+                                    observed_uid,
+                                    if read == 0 { observed_version } else { "43" },
+                                ),
+                                404 => status_body(404, "NotFound"),
+                                _ => status_body(500, "InternalError"),
                             };
                             (status, body)
                         }
-                        _ => panic!("unexpected Kubernetes request: {request:?}"),
+                        _ => panic!("unexpected Kubernetes request: {parts:?}"),
                     };
                     Ok::<_, std::io::Error>(
                         http::Response::builder()
@@ -6001,20 +6052,13 @@ mod tests {
             };
 
             let result = driver.delete_sandbox("sandbox-id").await;
-            if expect_absent {
-                assert_eq!(
-                    result,
-                    Ok(false),
-                    "read-back status {status}, UID {observed_uid:?}"
-                );
-            } else {
-                assert!(
-                    result.is_err(),
-                    "a live or unverified Sandbox cannot be removed: {result:?}"
-                );
-            }
+            assert_eq!(
+                result.map_err(|_| ()),
+                expected,
+                "read-back status {status}, UID {observed_uid:?}, version {observed_version}, retry response {retry_status:?}"
+            );
             assert!(
-                rechecked.load(Ordering::Relaxed),
+                rechecks.load(Ordering::Relaxed) > 0,
                 "a conflict requires a read-back"
             );
         }
