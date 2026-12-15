@@ -12,6 +12,8 @@ pub mod child_env;
 pub mod debug_rpc;
 #[cfg(unix)]
 pub mod identity;
+#[cfg(target_os = "linux")]
+mod isolated_terminal;
 pub mod log_push;
 pub mod managed_children;
 pub mod process;

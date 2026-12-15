@@ -1674,18 +1674,77 @@ async fn bridge_forward_tcp_stream(
 // Interactive exec handler (bidirectional stdin streaming)
 // ---------------------------------------------------------------------------
 
+enum InteractiveCommand {
+    Exec { command: String, tty: bool },
+    IsolatedTerminal { startup_data: Vec<u8> },
+}
+
+impl std::fmt::Debug for InteractiveCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Exec { .. } => f.write_str("Exec"),
+            Self::IsolatedTerminal { .. } => f.write_str("IsolatedTerminal"),
+        }
+    }
+}
+
+impl InteractiveCommand {
+    fn requests_pty(&self) -> bool {
+        match self {
+            Self::Exec { tty, .. } => *tty,
+            Self::IsolatedTerminal { .. } => true,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct InteractiveStart {
+    sandbox_id: String,
+    command: InteractiveCommand,
+    cols: u32,
+    rows: u32,
+    timeout_seconds: u32,
+}
+
 fn validate_interactive_exec_start(
     msg: Option<ExecSandboxInput>,
-) -> Result<ExecSandboxRequest, Status> {
+) -> Result<InteractiveStart, Status> {
     use openshell_core::proto::exec_sandbox_input::Payload;
 
     let msg =
         msg.ok_or_else(|| Status::invalid_argument("empty stream: expected start message"))?;
 
-    let Some(Payload::Start(req)) = msg.payload else {
-        return Err(Status::invalid_argument(
-            "first message must be a start payload",
-        ));
+    let req = match msg.payload {
+        Some(Payload::Start(req)) => req,
+        Some(Payload::IsolatedTerminalStart(req)) => {
+            if req.sandbox_id.is_empty() {
+                return Err(Status::invalid_argument("sandbox_id is required"));
+            }
+            if !(1..=1800).contains(&req.timeout_seconds) {
+                return Err(Status::invalid_argument(
+                    "isolated terminal timeout must be between 1 and 1800 seconds",
+                ));
+            }
+            if req.startup_data.len() > openshell_core::MAX_ISOLATED_TERMINAL_STARTUP_BYTES {
+                return Err(Status::invalid_argument(
+                    "isolated terminal startup data is too large",
+                ));
+            }
+            return Ok(InteractiveStart {
+                sandbox_id: req.sandbox_id,
+                command: InteractiveCommand::IsolatedTerminal {
+                    startup_data: req.startup_data,
+                },
+                cols: req.cols,
+                rows: req.rows,
+                timeout_seconds: req.timeout_seconds,
+            });
+        }
+        _ => {
+            return Err(Status::invalid_argument(
+                "first message must be a start payload",
+            ));
+        }
     };
 
     if req.sandbox_id.is_empty() {
@@ -1701,7 +1760,18 @@ fn validate_interactive_exec_start(
     }
     validate_exec_request_fields(&req)?;
 
-    Ok(req)
+    let command = build_remote_exec_command(&req)
+        .map_err(|e| Status::invalid_argument(format!("command construction failed: {e}")))?;
+    Ok(InteractiveStart {
+        sandbox_id: req.sandbox_id,
+        command: InteractiveCommand::Exec {
+            command,
+            tty: req.tty,
+        },
+        cols: req.cols,
+        rows: req.rows,
+        timeout_seconds: req.timeout_seconds,
+    })
 }
 
 pub(super) async fn handle_exec_sandbox_interactive(
@@ -1726,15 +1796,28 @@ pub(super) async fn handle_exec_sandbox_interactive(
         return Err(Status::failed_precondition("sandbox is not ready"));
     }
 
+    let mut command = req.command;
+    let target = match &mut command {
+        InteractiveCommand::Exec { .. } => relay_open::Target::Ssh(SshRelayTarget {}),
+        InteractiveCommand::IsolatedTerminal { startup_data } => {
+            relay_open::Target::IsolatedTerminal(
+                openshell_core::proto::IsolatedTerminalRelayTarget {
+                    startup_data: std::mem::take(startup_data),
+                },
+            )
+        }
+    };
     let (channel_id, relay_rx) = state
         .supervisor_sessions
-        .open_relay(sandbox.object_id(), std::time::Duration::from_secs(15))
+        .open_relay_with_target(
+            sandbox.object_id(),
+            target,
+            String::new(),
+            std::time::Duration::from_secs(15),
+        )
         .await
         .map_err(|e| Status::unavailable(format!("supervisor relay failed: {e}")))?;
 
-    let command_str = build_remote_exec_command(&req)
-        .map_err(|e| Status::invalid_argument(format!("command construction failed: {e}")))?;
-    let request_tty = req.tty;
     let timeout_seconds = req.timeout_seconds;
     let cols = if req.cols == 0 { 80 } else { req.cols };
     let rows = if req.rows == 0 { 24 } else { req.rows };
@@ -1760,9 +1843,8 @@ pub(super) async fn handle_exec_sandbox_interactive(
             &sandbox_id,
             &channel_id,
             relay_stream,
-            &command_str,
+            &command,
             input_stream,
-            request_tty,
             timeout_seconds,
             cols,
             rows,
@@ -2115,35 +2197,23 @@ async fn stream_interactive_exec_over_relay(
     sandbox_id: &str,
     channel_id: &str,
     relay_stream: tokio::io::DuplexStream,
-    command: &str,
+    command: &InteractiveCommand,
     input_stream: tonic::Streaming<ExecSandboxInput>,
-    request_tty: bool,
     timeout_seconds: u32,
     cols: u32,
     rows: u32,
 ) -> Result<(), Status> {
-    let command_preview: String = command
-        .chars()
-        .take(120)
-        .flat_map(char::escape_default)
-        .collect();
     info!(
         sandbox_id = %sandbox_id,
         channel_id = %channel_id,
-        command_len = command.len(),
-        command_preview = %command_preview,
+        isolated = matches!(command, InteractiveCommand::IsolatedTerminal { .. }),
         "ExecSandboxInteractive (relay): command started"
     );
 
-    let (local_proxy_port, proxy_task) = start_single_use_ssh_proxy_over_relay(relay_stream)
-        .await
-        .map_err(|e| Status::internal(format!("failed to start relay proxy: {e}")))?;
-
     let exec = run_interactive_exec_with_russh(
-        local_proxy_port,
+        relay_stream,
         command,
         input_stream,
-        request_tty,
         cols,
         rows,
         tx.clone(),
@@ -2166,19 +2236,10 @@ async fn stream_interactive_exec_over_relay(
                 )),
             }))
             .await;
-        let _ = proxy_task.await;
         return Ok(());
     };
 
-    let exit_code = match exec_result {
-        Ok(code) => code,
-        Err(status) => {
-            let _ = proxy_task.await;
-            return Err(status);
-        }
-    };
-
-    let _ = proxy_task.await;
+    let exit_code = exec_result?;
 
     let _ = tx
         .send(Ok(ExecSandboxEvent {
@@ -2192,10 +2253,9 @@ async fn stream_interactive_exec_over_relay(
 }
 
 async fn run_interactive_exec_with_russh(
-    local_proxy_port: u16,
-    command: &str,
+    relay_stream: tokio::io::DuplexStream,
+    command: &InteractiveCommand,
     mut input_stream: tonic::Streaming<ExecSandboxInput>,
-    request_tty: bool,
     cols: u32,
     rows: u32,
     tx: mpsc::Sender<Result<ExecSandboxEvent, Status>>,
@@ -2203,26 +2263,9 @@ async fn run_interactive_exec_with_russh(
     use openshell_core::proto::exec_sandbox_input::Payload;
     use russh::ChannelMsg;
 
-    if command.as_bytes().contains(&0) {
-        return Err(Status::invalid_argument(
-            "command contains null bytes at transport boundary",
-        ));
-    }
-    if command.len() > MAX_COMMAND_STRING_LEN {
-        return Err(Status::invalid_argument(format!(
-            "command exceeds {MAX_COMMAND_STRING_LEN} byte limit at transport boundary"
-        )));
-    }
-
-    let stream = TcpStream::connect(("127.0.0.1", local_proxy_port))
-        .await
-        .map_err(|e| Status::internal(format!("failed to connect to ssh proxy: {e}")))?;
-    // russh client end of the loopback exec bridge — disable Nagle so keystroke
-    // and PTY tinygrams don't stall on delayed ACKs.
-    set_tcp_nodelay_best_effort(&stream);
-
+    let request_tty = command.requests_pty();
     let config = Arc::new(exec_ssh_client_config());
-    let mut client = russh::client::connect_stream(config, stream, SandboxSshClientHandler)
+    let mut client = russh::client::connect_stream(config, relay_stream, SandboxSshClientHandler)
         .await
         .map_err(|e| Status::internal(format!("failed to establish ssh transport: {e}")))?;
 
@@ -2251,14 +2294,20 @@ async fn run_interactive_exec_with_russh(
             .map_err(|e| Status::internal(format!("failed to allocate PTY: {e}")))?;
     }
 
-    channel
-        .exec(true, command.as_bytes())
-        .await
-        .map_err(|e| Status::internal(format!("failed to execute command over ssh: {e}")))?;
+    let isolated = matches!(command, InteractiveCommand::IsolatedTerminal { .. });
+    let start = match command {
+        InteractiveCommand::Exec { command, .. } => channel.exec(true, command.as_bytes()).await,
+        InteractiveCommand::IsolatedTerminal { .. } => {
+            channel
+                .request_subsystem(true, openshell_core::ISOLATED_TERMINAL_SUBSYSTEM)
+                .await
+        }
+    };
+    start.map_err(|e| Status::internal(format!("failed to start interactive ssh channel: {e}")))?;
 
     let (mut read_half, write_half) = channel.split();
 
-    let stdin_task = tokio::spawn(async move {
+    let stdin = async move {
         while let Ok(Some(msg)) = input_stream.message().await {
             match msg.payload {
                 Some(Payload::Stdin(data)) => {
@@ -2273,28 +2322,51 @@ async fn run_interactive_exec_with_russh(
                             .await;
                     }
                 }
-                Some(Payload::Start(_)) | None => {}
+                Some(Payload::Start(_) | Payload::IsolatedTerminalStart(_)) | None => {}
             }
         }
         let _ = write_half.eof().await;
         let _ = write_half.close().await;
-    });
+    };
+    tokio::pin!(stdin);
+    let mut stdin_closed = false;
 
     let mut exit_code: Option<i32> = None;
     loop {
         // Bound the post-ExitStatus wait against a lost Close.
-        let msg = if exit_code.is_some() {
-            match tokio::time::timeout(EXEC_POST_EXIT_CLOSE_TIMEOUT, read_half.wait()).await {
-                Ok(Some(msg)) => msg,
-                Ok(None) | Err(_) => break,
-            }
-        } else {
-            match read_half.wait().await {
-                Some(msg) => msg,
-                None => break,
+        let receive = async {
+            if exit_code.is_some() {
+                tokio::time::timeout(EXEC_POST_EXIT_CLOSE_TIMEOUT, read_half.wait())
+                    .await
+                    .unwrap_or(None)
+            } else {
+                read_half.wait().await
             }
         };
+        let msg = tokio::select! {
+            () = tx.closed() => break,
+            () = &mut stdin, if !stdin_closed => {
+                stdin_closed = true;
+                continue;
+            }
+            result = receive => match result {
+                Some(msg) => msg,
+                None => break,
+            },
+        };
         match msg {
+            ChannelMsg::Failure if isolated => {
+                let _ = client
+                    .disconnect(
+                        russh::Disconnect::ByApplication,
+                        "isolated terminal unavailable",
+                        "en",
+                    )
+                    .await;
+                return Err(Status::failed_precondition(
+                    "supervisor does not provide an isolated terminal",
+                ));
+            }
             ChannelMsg::Data { data } => {
                 let event = Ok(ExecSandboxEvent {
                     payload: Some(openshell_core::proto::exec_sandbox_event::Payload::Stdout(
@@ -2327,8 +2399,6 @@ async fn run_interactive_exec_with_russh(
             _ => {}
         }
     }
-
-    stdin_task.abort();
 
     let _ = client
         .disconnect(russh::Disconnect::ByApplication, "exec complete", "en")
@@ -2707,7 +2777,7 @@ mod tests {
         };
         match validate_tcp_forward_init(&init).expect("ssh target should pass") {
             relay_open::Target::Ssh(_) => {}
-            other @ relay_open::Target::Tcp(_) => panic!("expected SSH target, got {other:?}"),
+            _ => panic!("expected SSH target"),
         }
     }
 
@@ -3317,10 +3387,46 @@ mod tests {
         };
         let req = validate_interactive_exec_start(Some(msg)).unwrap();
         assert_eq!(req.sandbox_id, "test-id");
-        assert_eq!(req.command, vec!["bash"]);
-        assert!(req.tty);
+        assert!(
+            matches!(req.command, InteractiveCommand::Exec { ref command, tty: true } if command == "bash")
+        );
         assert_eq!(req.cols, 120);
         assert_eq!(req.rows, 40);
+    }
+
+    #[test]
+    fn interactive_exec_validates_isolated_terminal_lifetime() {
+        use openshell_core::proto::{IsolatedTerminalStart, exec_sandbox_input::Payload};
+
+        for (sandbox_id, timeout, accepted) in [
+            ("test-id", 1800, true),
+            ("test-id", 0, false),
+            ("test-id", 1801, false),
+            ("", 1800, false),
+        ] {
+            let start = ExecSandboxInput {
+                payload: Some(Payload::IsolatedTerminalStart(IsolatedTerminalStart {
+                    sandbox_id: sandbox_id.to_string(),
+                    cols: 120,
+                    rows: 40,
+                    timeout_seconds: timeout,
+                    startup_data: Vec::new(),
+                })),
+            };
+            let result = validate_interactive_exec_start(Some(start));
+            if accepted {
+                let start = result.unwrap();
+                assert!(matches!(
+                    start.command,
+                    InteractiveCommand::IsolatedTerminal { .. }
+                ));
+                assert!(start.command.requests_pty());
+                assert_eq!(start.sandbox_id, sandbox_id);
+                assert_eq!(start.timeout_seconds, timeout);
+            } else {
+                assert_eq!(result.unwrap_err().code(), tonic::Code::InvalidArgument);
+            }
+        }
     }
 
     #[tokio::test]

@@ -37,4 +37,7 @@ type ExecInterface interface {
 	Run(ctx context.Context, workspace, sandboxName string, command []string, opts ...ExecOptions) (*ExecResult, error)
 	Stream(ctx context.Context, workspace, sandboxName string, command []string, opts ...ExecOptions) (ExecStream, error)
 	Interactive(ctx context.Context, workspace, sandboxName string, command []string, cols, rows uint32, opts ...ExecOptions) (InteractiveSession, error)
+	// IsolatedTerminal opens a Bash session with a dedicated Linux UID and HOME.
+	// The gateway rejects this mode if the supervisor does not support it.
+	IsolatedTerminal(ctx context.Context, workspace, sandboxName string, cols, rows uint32, startupData []byte) (InteractiveSession, error)
 }

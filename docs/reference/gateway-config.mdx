@@ -547,7 +547,21 @@ proxy_uid                      = 1337
 # inspection capabilities, and enforce endpoint/L7 policy without matching
 # policy.binaries.
 process_binary_aware_network_policy = true
+# Exact agent image approved to host the sidecar terminal launcher.
+# isolated_terminal_image = "registry.example/runner@sha256:<64-hex-digest>"
 ```
+
+`isolated_terminal_image` defaults to empty. Set Helm
+`supervisor.sidecar.isolatedTerminalImage` to opt in. Use an operator-trusted
+image pinned to its digest. The driver enables the launcher for the exact
+image in binary-aware sidecar Pods that use the default Kubernetes runtime and
+workspace storage, without GPU or Pod user namespaces. The only supported
+caller annotations are MOI compute accounting metadata under `moi.matrixorigin.cn/`:
+`compute-binding-id`, `compute-resource-id`, and `lifecycle-instance-id`.
+The launcher drops privileges before executing workload or terminal commands.
+The terminal uses the agent container's root filesystem under its own UID and
+the sandbox policy. This setting applies when the driver creates a Sandbox
+Pod template. Existing templates retain their original supervisor mode.
 
 In managed workspace mode, the Kubernetes driver copies each explicitly named
 `image_pull_secrets` Secret from `namespace` into the managed workspace

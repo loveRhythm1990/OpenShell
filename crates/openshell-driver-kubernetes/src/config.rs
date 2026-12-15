@@ -149,6 +149,9 @@ pub struct KubernetesSidecarConfig {
     /// drops the extra `/proc` inspection permissions, and evaluates
     /// endpoint/L7 policy without matching `policy.binaries`.
     pub process_binary_aware_network_policy: bool,
+    /// Exact, digest-pinned image approved to host the isolated terminal
+    /// launcher in its agent container. An empty value disables the launcher.
+    pub isolated_terminal_image: String,
 }
 
 impl Default for KubernetesSidecarConfig {
@@ -156,6 +159,7 @@ impl Default for KubernetesSidecarConfig {
         Self {
             proxy_uid: DEFAULT_PROXY_UID,
             process_binary_aware_network_policy: true,
+            isolated_terminal_image: String::new(),
         }
     }
 }
@@ -503,6 +507,34 @@ impl KubernetesComputeConfig {
 
     pub fn validate_proxy_uid(&self) -> Result<(), String> {
         self.sidecar.validate_proxy_uid()
+    }
+
+    /// Validate the optional platform-owned isolated terminal image.
+    pub fn validate_sidecar_isolated_terminal(&self) -> Result<(), String> {
+        let image = &self.sidecar.isolated_terminal_image;
+        if image.is_empty() {
+            return Ok(());
+        }
+
+        let pinned = image.rsplit_once("@sha256:").is_some_and(|(name, digest)| {
+            !name.is_empty()
+                && !name.contains('@')
+                && !name.chars().any(char::is_whitespace)
+                && digest.len() == 64
+                && digest
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+        });
+        if !pinned {
+            return Err("sidecar.isolated_terminal_image must be pinned by SHA-256 digest".into());
+        }
+        if self.topology != SupervisorTopology::Sidecar
+            || !self.sidecar.process_binary_aware_network_policy
+            || self.enable_user_namespaces
+        {
+            return Err("sidecar.isolated_terminal_image requires binary-aware sidecar mode without pod user namespaces".into());
+        }
+        Ok(())
     }
 
     /// Validate the operator-owned corporate upstream proxy configuration.
@@ -1026,6 +1058,29 @@ mod tests {
         });
         let cfg: KubernetesComputeConfig = serde_json::from_value(json).unwrap();
         assert_eq!(cfg.topology, SupervisorTopology::Combined);
+    }
+
+    #[test]
+    fn sidecar_isolated_terminal_requires_an_operator_pinned_supported_image() {
+        let mut cfg = KubernetesComputeConfig {
+            topology: SupervisorTopology::Sidecar,
+            ..Default::default()
+        };
+        assert!(cfg.validate_sidecar_isolated_terminal().is_ok());
+
+        cfg.sidecar.isolated_terminal_image = "registry.example/runner:latest".into();
+        assert!(cfg.validate_sidecar_isolated_terminal().is_err());
+
+        cfg.sidecar.isolated_terminal_image =
+            format!("registry.example/runner@sha256:{}", "a".repeat(64));
+        assert!(cfg.validate_sidecar_isolated_terminal().is_ok());
+
+        cfg.sidecar.process_binary_aware_network_policy = false;
+        assert!(cfg.validate_sidecar_isolated_terminal().is_err());
+
+        cfg.sidecar.process_binary_aware_network_policy = true;
+        cfg.enable_user_namespaces = true;
+        assert!(cfg.validate_sidecar_isolated_terminal().is_err());
     }
 
     #[test]

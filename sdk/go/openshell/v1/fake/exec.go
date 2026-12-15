@@ -47,11 +47,20 @@ func (c *fakeExecClient) Stream(_ context.Context, _, sandboxName string, _ []st
 
 // Interactive returns Unimplemented.
 func (c *fakeExecClient) Interactive(_ context.Context, _, sandboxName string, _ []string, _, _ uint32, _ ...v1.ExecOptions) (v1.InteractiveSession, error) {
+	return c.unsupportedInteractive(sandboxName, "Interactive")
+}
+
+// IsolatedTerminal returns Unimplemented.
+func (c *fakeExecClient) IsolatedTerminal(_ context.Context, _, sandboxName string, _, _ uint32, _ []byte) (v1.InteractiveSession, error) {
+	return c.unsupportedInteractive(sandboxName, "IsolatedTerminal")
+}
+
+func (c *fakeExecClient) unsupportedInteractive(sandboxName, operation string) (v1.InteractiveSession, error) {
 	if c.closedFunc() {
 		return nil, &types.StatusError{Code: types.ErrorUnavailable, Message: "client is closed"}
 	}
 	if sandboxName == "" {
 		return nil, &types.StatusError{Code: types.ErrorInvalidArgument, Message: "sandbox name must not be empty"}
 	}
-	return nil, &types.StatusError{Code: types.ErrorUnimplemented, Message: "Interactive is not supported by the fake client"}
+	return nil, &types.StatusError{Code: types.ErrorUnimplemented, Message: operation + " is not supported by the fake client"}
 }

@@ -95,7 +95,7 @@ pub async fn run_process(
     // sandbox user/group. Runs as the supervisor (root) before the child
     // is forked so the workload sees writable paths it owns.
     #[cfg(unix)]
-    if enforcement_mode.uses_privileged_process_setup() {
+    if enforcement_mode == ProcessEnforcementMode::Full {
         crate::process::prepare_filesystem_with_identity(
             policy,
             resolved_process_identity,

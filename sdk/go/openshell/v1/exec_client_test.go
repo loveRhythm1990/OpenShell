@@ -384,6 +384,33 @@ func TestExecInteractive(t *testing.T) {
 	assert.Equal(t, uint32(24), startReq.GetRows())
 }
 
+func TestExecIsolatedTerminal(t *testing.T) {
+	mock := newMockExecServer()
+	mock.interactiveEvents = []*pb.ExecSandboxEvent{
+		{Payload: &pb.ExecSandboxEvent_Exit{Exit: &pb.ExecSandboxExit{ExitCode: 0}}},
+	}
+	client, cleanup := setupExecTest(t, mock)
+	defer cleanup()
+
+	startup := []byte("test-startup-data")
+	session, err := client.IsolatedTerminal(t.Context(), "default", "test-sandbox", 100, 30, startup)
+	require.NoError(t, err)
+	defer func() { _ = session.Close() }()
+	_, err = session.ExitCode()
+	require.NoError(t, err)
+
+	mock.mu.Lock()
+	defer mock.mu.Unlock()
+	require.Len(t, mock.receivedInputs, 1)
+	start := mock.receivedInputs[0].GetIsolatedTerminalStart()
+	require.NotNil(t, start)
+	assert.Equal(t, "sb-test-sandbox", start.GetSandboxId())
+	assert.Equal(t, uint32(100), start.GetCols())
+	assert.Equal(t, uint32(30), start.GetRows())
+	assert.Equal(t, uint32(1800), start.GetTimeoutSeconds())
+	assert.Equal(t, startup, start.GetStartupData())
+}
+
 func TestExecInteractive_CloseCancelsReceiveStream(t *testing.T) {
 	mock := newMockExecServer()
 	mock.interactiveBlock = true

@@ -1315,7 +1315,20 @@ message ExecSandboxInput {
     bytes stdin = 2;
     // Terminal window size change.
     ExecSandboxWindowResize resize = 3;
+    // First message: start a shell with a dedicated Unix identity.
+    IsolatedTerminalStart isolated_terminal_start = 4;
   }
+}
+
+// An interactive Bash session with a supervisor-owned identity and home.
+message IsolatedTerminalStart {
+  string sandbox_id = 1;
+  uint32 cols = 2;
+  uint32 rows = 3;
+  // Maximum lifetime in seconds. Must be between 1 and 1800.
+  uint32 timeout_seconds = 4;
+  // Optional opaque data projected into this session's private startup file.
+  bytes startup_data = 5 [(openshell.options.v1.secret) = true];
 }
 
 // Terminal window resize event for interactive exec.
@@ -2146,6 +2159,7 @@ message RelayOpen {
   oneof target {
     SshRelayTarget ssh = 2;
     TcpRelayTarget tcp = 3;
+    IsolatedTerminalRelayTarget isolated_terminal = 4;
   }
   // Optional service identifier for audit/correlation.
   string service_id = 5;
@@ -2153,6 +2167,10 @@ message RelayOpen {
 
 // Built-in SSH relay target.
 message SshRelayTarget {}
+
+message IsolatedTerminalRelayTarget {
+  bytes startup_data = 1 [(openshell.options.v1.secret) = true];
+}
 
 // TCP target dialed by the supervisor from inside the sandbox.
 message TcpRelayTarget {

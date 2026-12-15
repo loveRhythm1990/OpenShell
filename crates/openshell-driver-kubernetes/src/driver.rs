@@ -509,6 +509,9 @@ impl KubernetesComputeDriver {
             .validate_proxy_uid()
             .map_err(KubernetesDriverError::Precondition)?;
         config
+            .validate_sidecar_isolated_terminal()
+            .map_err(KubernetesDriverError::Precondition)?;
+        config
             .validate_upstream_proxy_config()
             .map_err(KubernetesDriverError::Precondition)?;
         let base_config = match kube::Config::incluster() {
@@ -1443,6 +1446,7 @@ impl KubernetesComputeDriver {
                 .config
                 .sidecar
                 .process_binary_aware_network_policy,
+            isolated_terminal_image: &self.config.sidecar.isolated_terminal_image,
             https_proxy: self.config.https_proxy.as_deref(),
             no_proxy: self.config.no_proxy.as_deref(),
             proxy_auth_secret_name: self.config.proxy_auth_secret_name.as_deref(),
@@ -3110,6 +3114,7 @@ fn copy_log_level_env(
 fn supervisor_sidecar_env(
     template_environment: &std::collections::HashMap<String, String>,
     spec_environment: &std::collections::HashMap<String, String>,
+    supervisor_topology: &str,
     params: &SandboxPodParams<'_>,
 ) -> Vec<serde_json::Value> {
     let mut env = Vec::new();
@@ -3123,27 +3128,34 @@ fn supervisor_sidecar_env(
         provider_spiffe_socket_path(params),
     );
     if !params.client_tls_secret_name.is_empty() {
+        let client_tls_path = if supervisor_topology
+            == openshell_core::sandbox_env::SIDECAR_ISOLATED_TERMINAL_TOPOLOGY
+        {
+            openshell_core::container_paths::CLIENT_TLS_DIR
+        } else {
+            SIDECAR_CLIENT_TLS_MOUNT_PATH
+        };
         upsert_env(
             &mut env,
             openshell_core::sandbox_env::TLS_CA,
-            &format!("{SIDECAR_CLIENT_TLS_MOUNT_PATH}/ca.crt"),
+            &format!("{client_tls_path}/ca.crt"),
         );
         upsert_env(
             &mut env,
             openshell_core::sandbox_env::TLS_CERT,
-            &format!("{SIDECAR_CLIENT_TLS_MOUNT_PATH}/tls.crt"),
+            &format!("{client_tls_path}/tls.crt"),
         );
         upsert_env(
             &mut env,
             openshell_core::sandbox_env::TLS_KEY,
-            &format!("{SIDECAR_CLIENT_TLS_MOUNT_PATH}/tls.key"),
+            &format!("{client_tls_path}/tls.key"),
         );
     }
     copy_log_level_env(&mut env, template_environment, spec_environment);
     upsert_env(
         &mut env,
         openshell_core::sandbox_env::SUPERVISOR_TOPOLOGY,
-        "sidecar",
+        supervisor_topology,
     );
     upsert_env(
         &mut env,
@@ -3179,6 +3191,7 @@ fn supervisor_sidecar_env(
 fn supervisor_sidecar_container(
     template_environment: &std::collections::HashMap<String, String>,
     spec_environment: &std::collections::HashMap<String, String>,
+    supervisor_topology: &str,
     params: &SandboxPodParams<'_>,
 ) -> serde_json::Value {
     let proxy_uid = effective_sidecar_proxy_uid(params);
@@ -3199,7 +3212,7 @@ fn supervisor_sidecar_container(
             SUPERVISOR_IMAGE_BINARY_PATH,
             "--mode=network",
         ],
-        "env": supervisor_sidecar_env(template_environment, spec_environment, params),
+        "env": supervisor_sidecar_env(template_environment, spec_environment, supervisor_topology, params),
         "securityContext": {
             "runAsUser": proxy_uid,
             "runAsGroup": params.sandbox_gid,
@@ -3228,6 +3241,18 @@ fn supervisor_sidecar_container(
         );
     if !params.supervisor_image_pull_policy.is_empty() {
         container["imagePullPolicy"] = serde_json::json!(params.supervisor_image_pull_policy);
+    }
+    if supervisor_topology == openshell_core::sandbox_env::SIDECAR_ISOLATED_TERMINAL_TOPOLOGY
+        && !params.client_tls_secret_name.is_empty()
+    {
+        container["volumeMounts"]
+            .as_array_mut()
+            .expect("volumeMounts is an array")
+            .push(serde_json::json!({
+                "name": CLIENT_TLS_VOLUME_NAME,
+                "mountPath": openshell_core::container_paths::CLIENT_TLS_DIR,
+                "readOnly": true
+            }));
     }
     if params.provider_spiffe_enabled {
         container["volumeMounts"]
@@ -3259,7 +3284,10 @@ fn effective_sidecar_proxy_uid(params: &SandboxPodParams<'_>) -> u32 {
     }
 }
 
-fn supervisor_network_init_container(params: &SandboxPodParams<'_>) -> serde_json::Value {
+fn supervisor_network_init_container(
+    params: &SandboxPodParams<'_>,
+    isolated_terminal: bool,
+) -> serde_json::Value {
     let proxy_uid = effective_sidecar_proxy_uid(params);
     let mut container = serde_json::json!({
         "name": SUPERVISOR_NETWORK_INIT_CONTAINER_NAME,
@@ -3293,7 +3321,7 @@ fn supervisor_network_init_container(params: &SandboxPodParams<'_>) -> serde_jso
     if !params.supervisor_image_pull_policy.is_empty() {
         container["imagePullPolicy"] = serde_json::json!(params.supervisor_image_pull_policy);
     }
-    if !params.client_tls_secret_name.is_empty() {
+    if !isolated_terminal && !params.client_tls_secret_name.is_empty() {
         container["volumeMounts"]
             .as_array_mut()
             .expect("volumeMounts is an array")
@@ -3313,10 +3341,17 @@ fn apply_supervisor_sidecar_topology(
     pod_template: &mut serde_json::Value,
     template_environment: &std::collections::HashMap<String, String>,
     spec_environment: &std::collections::HashMap<String, String>,
+    isolated_terminal: bool,
     params: &SandboxPodParams<'_>,
 ) {
     let Some(spec) = pod_template.get_mut("spec").and_then(|v| v.as_object_mut()) else {
         return;
+    };
+
+    let supervisor_topology = if isolated_terminal {
+        openshell_core::sandbox_env::SIDECAR_ISOLATED_TERMINAL_TOPOLOGY
+    } else {
+        "sidecar"
     };
 
     let pod_security_context = spec
@@ -3355,7 +3390,7 @@ fn apply_supervisor_sidecar_topology(
         .or_insert_with(|| serde_json::json!([]))
         .as_array_mut();
     if let Some(init_containers) = init_containers {
-        init_containers.push(supervisor_network_init_container(params));
+        init_containers.push(supervisor_network_init_container(params, isolated_terminal));
     }
 
     let Some(containers) = spec.get_mut("containers").and_then(|v| v.as_array_mut()) else {
@@ -3391,22 +3426,34 @@ fn apply_supervisor_sidecar_topology(
         if let Some(sc) = security_context.as_object_mut() {
             sc.insert(
                 "runAsUser".to_string(),
-                serde_json::json!(params.sandbox_uid),
+                serde_json::json!(if isolated_terminal {
+                    0
+                } else {
+                    params.sandbox_uid
+                }),
             );
             sc.insert(
                 "runAsGroup".to_string(),
                 serde_json::json!(params.sandbox_gid),
             );
-            sc.insert("runAsNonRoot".to_string(), serde_json::json!(true));
+            sc.insert(
+                "runAsNonRoot".to_string(),
+                serde_json::json!(!isolated_terminal),
+            );
             sc.insert(
                 "allowPrivilegeEscalation".to_string(),
                 serde_json::json!(false),
             );
             sc.insert(
                 "capabilities".to_string(),
-                serde_json::json!({
-                    "drop": ["ALL"]
-                }),
+                if isolated_terminal {
+                    serde_json::json!({
+                        "drop": ["ALL"],
+                        "add": ["CHOWN", "DAC_OVERRIDE", "FOWNER", "KILL", "SETGID", "SETUID", "SETPCAP"]
+                    })
+                } else {
+                    serde_json::json!({"drop": ["ALL"]})
+                },
             );
         }
 
@@ -3428,6 +3475,29 @@ fn apply_supervisor_sidecar_topology(
             .or_insert_with(|| serde_json::json!([]))
             .as_array_mut();
         if let Some(env) = env {
+            if isolated_terminal {
+                // Apply caller environment only after the launcher drops privileges.
+                *env = build_env_list(
+                    None,
+                    &std::collections::HashMap::new(),
+                    &std::collections::HashMap::new(),
+                    params.sandbox_id,
+                    params.sandbox_name,
+                    params.grpc_endpoint,
+                    SIDECAR_SSH_SOCKET_FILE,
+                    false,
+                    None,
+                );
+                let mut workload_env = template_environment.clone();
+                workload_env.extend(spec_environment.clone());
+                upsert_env(
+                    env,
+                    openshell_core::sandbox_env::USER_ENVIRONMENT,
+                    &serde_json::to_string(&workload_env)
+                        .expect("string map serializes")
+                        .replace('$', "$$"),
+                );
+            }
             remove_env(env, openshell_core::sandbox_env::ENDPOINT);
             remove_env(env, openshell_core::sandbox_env::GATEWAY_TLS_SERVER_NAME);
             remove_env(env, openshell_core::sandbox_env::TLS_CA);
@@ -3443,7 +3513,7 @@ fn apply_supervisor_sidecar_topology(
             upsert_env(
                 env,
                 openshell_core::sandbox_env::SUPERVISOR_TOPOLOGY,
-                "sidecar",
+                supervisor_topology,
             );
             upsert_env(
                 env,
@@ -3472,6 +3542,7 @@ fn apply_supervisor_sidecar_topology(
     containers.push(supervisor_sidecar_container(
         template_environment,
         spec_environment,
+        supervisor_topology,
         params,
     ));
 }
@@ -3674,6 +3745,7 @@ struct SandboxPodParams<'a> {
     unrestricted_network: bool,
     proxy_uid: u32,
     process_binary_aware_network_policy: bool,
+    isolated_terminal_image: &'a str,
     https_proxy: Option<&'a str>,
     no_proxy: Option<&'a str>,
     proxy_auth_secret_name: Option<&'a str>,
@@ -3717,6 +3789,7 @@ impl Default for SandboxPodParams<'_> {
             unrestricted_network: false,
             proxy_uid: DEFAULT_PROXY_UID,
             process_binary_aware_network_policy: true,
+            isolated_terminal_image: "",
             https_proxy: None,
             no_proxy: None,
             proxy_auth_secret_name: None,
@@ -3965,6 +4038,16 @@ fn sandbox_template_to_k8s_with_validated_config(
             _ => None,
         })
         .unwrap_or_default();
+    // MOI records compute accounting on the Pod. Keep these metadata keys
+    // intact and exclude all other caller annotations from launcher eligibility.
+    let has_custom_annotations = pod_annotations.keys().any(|key| {
+        !matches!(
+            key.as_str(),
+            "moi.matrixorigin.cn/compute-binding-id"
+                | "moi.matrixorigin.cn/compute-resource-id"
+                | "moi.matrixorigin.cn/lifecycle-instance-id"
+        )
+    });
     if !params.sandbox_id.is_empty() {
         pod_annotations.insert(
             "openshell.io/sandbox-id".to_string(),
@@ -3988,7 +4071,7 @@ fn sandbox_template_to_k8s_with_validated_config(
             (!params.default_runtime_class_name.is_empty())
                 .then(|| params.default_runtime_class_name.to_string())
         });
-    if let Some(runtime_class) = runtime_class_name {
+    if let Some(runtime_class) = &runtime_class_name {
         spec.insert(
             "runtimeClassName".to_string(),
             serde_json::json!(runtime_class),
@@ -4245,6 +4328,14 @@ fn sandbox_template_to_k8s_with_validated_config(
                 &mut result,
                 &template.environment,
                 spec_environment,
+                image == params.isolated_terminal_image
+                    && !image.is_empty()
+                    && params.process_binary_aware_network_policy
+                    && !use_user_namespaces
+                    && runtime_class_name.is_none()
+                    && !has_custom_annotations
+                    && driver_config.containers.agent.volume_mounts.is_empty()
+                    && gpu_requirements.is_none(),
                 params,
             );
         }
@@ -4855,9 +4946,10 @@ fn startup_credential_patch(
         .first_mut()
         .and_then(|container| container["env"].as_array_mut())
         .ok_or_else(invalid_template)?;
-    if !env.iter().any(|entry| entry["name"] == "ASTRA_EDGE_ID") {
-        return Err(invalid_template());
-    }
+    let privileged_sidecar = env.iter().any(|entry| {
+        entry["name"] == openshell_core::sandbox_env::SUPERVISOR_TOPOLOGY
+            && entry["value"] == openshell_core::sandbox_env::SIDECAR_ISOLATED_TERMINAL_TOPOLOGY
+    });
     let snapshot_name = openshell_core::sandbox_env::USER_ENVIRONMENT;
     let mut snapshot_index = env
         .iter()
@@ -4871,6 +4963,17 @@ fn startup_credential_patch(
     } else {
         BTreeMap::new()
     };
+
+    let has_edge_id = if privileged_sidecar {
+        snapshot
+            .get("ASTRA_EDGE_ID")
+            .is_some_and(|id| !id.is_empty())
+    } else {
+        env.iter().any(|entry| entry["name"] == "ASTRA_EDGE_ID")
+    };
+    if !has_edge_id {
+        return Err(invalid_template());
+    }
 
     // Kubelet expands references to earlier env entries. Preserve the JSON
     // string map expected by old supervisors without storing any token in it.
@@ -7177,6 +7280,183 @@ mod tests {
             volume["image"].get("pullPolicy").is_none(),
             "pullPolicy should be omitted when empty"
         );
+    }
+
+    #[test]
+    fn sidecar_isolated_terminal_uses_only_the_approved_agent_rootfs() {
+        let image = "registry.example/runner@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let params = SandboxPodParams {
+            topology: SupervisorTopology::Sidecar,
+            isolated_terminal_image: image,
+            default_image: image,
+            client_tls_secret_name: "fixture-client-tls",
+            sandbox_uid: 1000,
+            sandbox_gid: 1000,
+            ..SandboxPodParams::default()
+        };
+        let user_env = std::collections::HashMap::from([
+            ("LD_PRELOAD".to_owned(), "/sandbox/example.so".to_owned()),
+            ("ASTRA_EDGE_ID".to_owned(), "example".to_owned()),
+        ]);
+        let render = |template: &SandboxTemplate, params: &SandboxPodParams<'_>| {
+            sandbox_template_to_k8s(template, false, &user_env, true, params)
+        };
+        let manifest = render(&SandboxTemplate::default(), &params);
+        let agent = &manifest["spec"]["containers"][0];
+        let network = &manifest["spec"]["containers"][1];
+        assert_eq!(agent["image"], image);
+        assert_eq!(agent["securityContext"]["runAsUser"], 0);
+        assert_eq!(agent["securityContext"]["allowPrivilegeEscalation"], false);
+        assert_eq!(
+            agent["securityContext"]["capabilities"]["add"],
+            serde_json::json!([
+                "CHOWN",
+                "DAC_OVERRIDE",
+                "FOWNER",
+                "KILL",
+                "SETGID",
+                "SETUID",
+                "SETPCAP"
+            ])
+        );
+        for container in [agent, network] {
+            assert_eq!(
+                rendered_env(container, openshell_core::sandbox_env::SUPERVISOR_TOPOLOGY),
+                Some(openshell_core::sandbox_env::SIDECAR_ISOLATED_TERMINAL_TOPOLOGY),
+            );
+        }
+        assert!(
+            network["volumeMounts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|mount| {
+                    mount["name"] == CLIENT_TLS_VOLUME_NAME && mount["readOnly"] == true
+                })
+        );
+        assert!(
+            agent["volumeMounts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|mount| {
+                    mount["name"] != CLIENT_TLS_VOLUME_NAME && mount["name"] != "openshell-sa-token"
+                })
+        );
+        let network_init = manifest["spec"]["initContainers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|container| container["name"] == SUPERVISOR_NETWORK_INIT_CONTAINER_NAME)
+            .unwrap();
+        assert!(
+            network_init["volumeMounts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|mount| mount["name"] != CLIENT_TLS_VOLUME_NAME)
+        );
+        assert!(rendered_env(agent, "LD_PRELOAD").is_none());
+        assert!(rendered_env(agent, "ASTRA_EDGE_ID").is_none());
+        let child: std::collections::HashMap<String, String> = serde_json::from_str(
+            rendered_env(agent, openshell_core::sandbox_env::USER_ENVIRONMENT).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(child, user_env);
+        let unapproved = render(
+            &SandboxTemplate {
+                image: "registry.example/runner:latest".into(),
+                ..Default::default()
+            },
+            &params,
+        );
+        assert_eq!(
+            unapproved["spec"]["containers"][0]["securityContext"]["runAsUser"],
+            1000
+        );
+        let relaxed = render(
+            &SandboxTemplate::default(),
+            &SandboxPodParams {
+                process_binary_aware_network_policy: false,
+                ..params.clone()
+            },
+        );
+        assert_eq!(
+            relaxed["spec"]["containers"][0]["securityContext"]["runAsUser"],
+            1000
+        );
+    }
+
+    #[test]
+    fn sidecar_terminal_accepts_moi_binding_metadata_but_rejects_custom_annotations() {
+        use std::collections::HashMap;
+
+        let image = "registry.example/runner@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let params = SandboxPodParams {
+            topology: SupervisorTopology::Sidecar,
+            isolated_terminal_image: image,
+            ..SandboxPodParams::default()
+        };
+        let render = |annotations: &serde_json::Value| {
+            let template = SandboxTemplate {
+                image: image.to_owned(),
+                platform_config: Some(json_struct(serde_json::json!({"annotations": annotations}))),
+                ..Default::default()
+            };
+            sandbox_template_to_k8s(&template, false, &HashMap::new(), true, &params)
+        };
+        let mut annotations = serde_json::json!({
+            "moi.matrixorigin.cn/compute-binding-id": "sandbox/sbx-example",
+            "moi.matrixorigin.cn/compute-resource-id": "resource",
+            "moi.matrixorigin.cn/lifecycle-instance-id": "instance"
+        });
+        let pod = render(&annotations);
+        assert_eq!(pod["metadata"]["annotations"], annotations);
+        assert_eq!(
+            rendered_env(
+                &pod["spec"]["containers"][0],
+                openshell_core::sandbox_env::SUPERVISOR_TOPOLOGY
+            ),
+            Some(openshell_core::sandbox_env::SIDECAR_ISOLATED_TERMINAL_TOPOLOGY)
+        );
+        annotations["moi.matrixorigin.cn/custom"] = serde_json::json!("example");
+        let pod = render(&annotations);
+        assert_eq!(
+            rendered_env(
+                &pod["spec"]["containers"][0],
+                openshell_core::sandbox_env::SUPERVISOR_TOPOLOGY
+            ),
+            Some("sidecar")
+        );
+    }
+
+    #[test]
+    fn sidecar_isolated_terminal_preserves_startup_identity_on_resume() {
+        let topology = openshell_core::sandbox_env::SIDECAR_ISOLATED_TERMINAL_TOPOLOGY;
+        let env_name = openshell_core::sandbox_env::USER_ENVIRONMENT;
+        let sandbox: DynamicObject = serde_json::from_value(serde_json::json!({
+            "apiVersion": "agents.x-k8s.io/v1beta1",
+            "kind": "Sandbox",
+            "metadata": {"resourceVersion": "10"},
+            "spec": {
+                "operatingMode": "Suspended",
+                "podTemplate": {"spec": {"containers": [{"name": "agent", "env": [
+                    {"name": openshell_core::sandbox_env::SUPERVISOR_TOPOLOGY, "value": topology},
+                    {"name": env_name, "value": r#"{"ASTRA_EDGE_ID":"runner-example","KEEP":"custom"}"#}
+                ]}]}}
+            }
+        })).unwrap();
+        let patch = startup_credential_patch(&sandbox, SANDBOX_VERSION_V1BETA1, "test-secret", 2)
+            .unwrap()
+            .unwrap();
+        let agent = &patch["spec"]["podTemplate"]["spec"]["containers"][0];
+        assert!(rendered_env(agent, "ASTRA_EDGE_ID").is_none());
+        let child: std::collections::HashMap<String, String> =
+            serde_json::from_str(rendered_env(agent, env_name).unwrap()).unwrap();
+        assert_eq!(child["ASTRA_EDGE_ID"], "runner-example");
+        for name in openshell_core::sandbox_env::MOI_RUNNER_CREDENTIAL_NAMES {
+            assert_eq!(child[name], format!("$({name})"));
+        }
     }
 
     #[test]

@@ -4,9 +4,11 @@
 //! Unix-socket address helpers shared by the SSH server and relay client.
 
 use std::borrow::Cow;
-use std::path::Path;
-#[cfg(target_os = "linux")]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+pub fn isolated_terminal_path(path: &Path) -> PathBuf {
+    path.with_extension("terminal.sock")
+}
 
 /// Return whether a configured socket name denotes a Linux abstract socket.
 ///

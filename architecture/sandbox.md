@@ -49,6 +49,32 @@ OpenShell uses overlapping controls rather than a single sandbox primitive:
 The supervisor may enrich baseline filesystem allowances for runtime-required
 paths, such as proxy support files or GPU device paths when a GPU is present.
 
+### Isolated interactive terminals
+
+The interactive exec stream can start an isolated Bash session through an
+explicit start frame. A supporting privileged Linux supervisor gives each
+session a reserved UID and GID and a private home under a root-owned runtime
+directory. The shell starts there without shared Bash profiles, provider
+credentials, or workload environment variables. It retains the sandbox's
+network and filesystem policy and requires Landlock enforcement. Existing
+workspace files remain subject to the sandbox policy and Unix permissions.
+Combined mode uses a root-only Unix socket. An operator can approve one
+digest-pinned Kubernetes agent image to launch isolated terminals in
+binary-aware sidecar mode. Its process supervisor stays inside the agent
+container so the shell uses the same root filesystem. Workload and terminal
+children run under unprivileged identities. The network sidecar uses a separate
+abstract socket and checks the launcher UID and the PID from the authenticated
+control connection before sending startup data. The isolated listener checks
+the connecting root UID before consuming those bytes.
+
+The process supervisor writes the data to a file owned by the isolated identity with mode
+`0600`. The shell receives the file path in `OPENSHELL_TERMINAL_STARTUP_FILE`.
+
+The gateway opens a dedicated SSH subsystem for this mode. An incompatible
+supervisor rejects the subsystem without opening a regular shell. An older
+gateway rejects the start frame. The stream has a bounded lifetime, and the
+supervisor keeps the home while the shell runs.
+
 ## Network and Inference
 
 See [Sandbox Limits](sandbox-limits.md) for the current numeric safety ceilings,

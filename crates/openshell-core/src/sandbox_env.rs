@@ -32,6 +32,8 @@ pub const TELEMETRY_ENABLED: &str = "OPENSHELL_TELEMETRY_ENABLED";
 /// Supervisor pod/runtime topology. Kubernetes sidecar mode sets this to
 /// `"sidecar"`; the default combined supervisor path omits it.
 pub const SUPERVISOR_TOPOLOGY: &str = "OPENSHELL_SUPERVISOR_TOPOLOGY";
+/// Sidecar topology with an operator-approved, privileged process supervisor.
+pub const SIDECAR_ISOLATED_TERMINAL_TOPOLOGY: &str = "sidecar-isolated-terminal";
 
 /// Network enforcement backend selected by the compute driver.
 pub const NETWORK_ENFORCEMENT_MODE: &str = "OPENSHELL_NETWORK_ENFORCEMENT_MODE";

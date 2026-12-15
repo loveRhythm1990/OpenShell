@@ -83,17 +83,30 @@ func (e *execClient) Stream(ctx context.Context, workspace, sandboxName string, 
 }
 
 func (e *execClient) Interactive(ctx context.Context, workspace, sandboxName string, command []string, cols, rows uint32, opts ...ExecOptions) (InteractiveSession, error) {
+	var opt *ExecOptions
+	if len(opts) > 0 {
+		opt = &opts[0]
+	}
+	return e.interactive(ctx, workspace, sandboxName, func(sandboxID string) *pb.ExecSandboxInput {
+		start := converter.ExecInteractiveRequestToProto(sandboxID, command, cols, rows, opt)
+		return &pb.ExecSandboxInput{Payload: &pb.ExecSandboxInput_Start{Start: start}}
+	})
+}
+
+func (e *execClient) IsolatedTerminal(ctx context.Context, workspace, sandboxName string, cols, rows uint32, startupData []byte) (InteractiveSession, error) {
+	return e.interactive(ctx, workspace, sandboxName, func(sandboxID string) *pb.ExecSandboxInput {
+		start := &pb.IsolatedTerminalStart{SandboxId: sandboxID, Cols: cols, Rows: rows, TimeoutSeconds: 1800, StartupData: startupData}
+		return &pb.ExecSandboxInput{Payload: &pb.ExecSandboxInput_IsolatedTerminalStart{IsolatedTerminalStart: start}}
+	})
+}
+
+func (e *execClient) interactive(ctx context.Context, workspace, sandboxName string, start func(string) *pb.ExecSandboxInput) (InteractiveSession, error) {
 	if sandboxName == "" {
 		return nil, &StatusError{Code: ErrorInvalidArgument, Message: "sandbox name must not be empty"}
 	}
 	sb, err := e.sandboxes.Get(ctx, workspace, sandboxName)
 	if err != nil {
 		return nil, err
-	}
-
-	var opt *ExecOptions
-	if len(opts) > 0 {
-		opt = &opts[0]
 	}
 
 	streamCtx, cancel := context.WithCancel(ctx)
@@ -103,10 +116,7 @@ func (e *execClient) Interactive(ctx context.Context, workspace, sandboxName str
 		return nil, converter.FromGRPCError(err)
 	}
 
-	startReq := converter.ExecInteractiveRequestToProto(sb.ID, command, cols, rows, opt)
-	if sendErr := stream.Send(&pb.ExecSandboxInput{
-		Payload: &pb.ExecSandboxInput_Start{Start: startReq},
-	}); sendErr != nil {
+	if sendErr := stream.Send(start(sb.ID)); sendErr != nil {
 		cancel()
 		return nil, converter.FromGRPCError(sendErr)
 	}

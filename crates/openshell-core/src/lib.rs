@@ -71,3 +71,9 @@ pub const VERSION: &str = match option_env!("OPENSHELL_GIT_VERSION") {
 /// Used by tests in `openshell-server` to enumerate every RPC and verify that
 /// each one has an `#[rpc_auth(...)]` declaration on its handler.
 pub const FILE_DESCRIPTOR_SET: &[u8] = include_bytes!(env!("OPENSHELL_DESCRIPTOR_PATH"));
+
+/// SSH subsystem used for explicitly isolated interactive terminals.
+pub const ISOLATED_TERMINAL_SUBSYSTEM: &str = "isolated-terminal@openshell.dev";
+pub const MAX_ISOLATED_TERMINAL_STARTUP_BYTES: usize = 4096;
+/// Child environment variable containing the path of the private startup file.
+pub const ISOLATED_TERMINAL_STARTUP_FILE: &str = "OPENSHELL_TERMINAL_STARTUP_FILE";
