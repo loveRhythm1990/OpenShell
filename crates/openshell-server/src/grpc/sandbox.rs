@@ -34,6 +34,7 @@ use openshell_core::telemetry::{
 };
 use openshell_core::{ObjectId, ObjectName, ObjectWorkspace};
 use prost::Message;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::pin::Pin;
@@ -1781,6 +1782,7 @@ pub(super) async fn handle_exec_sandbox_interactive(
     use openshell_core::ObjectId;
 
     let principal = super::extract_principal(&request)?;
+    let home_key = request.metadata().get("x-openshell-terminal-home").cloned();
     let mut input_stream = request.into_inner();
 
     let first_msg = input_stream
@@ -1803,6 +1805,7 @@ pub(super) async fn handle_exec_sandbox_interactive(
             relay_open::Target::IsolatedTerminal(
                 openshell_core::proto::IsolatedTerminalRelayTarget {
                     startup_data: std::mem::take(startup_data),
+                    home_key: terminal_home_key(home_key.as_ref(), &principal)?,
                 },
             )
         }
@@ -1857,6 +1860,39 @@ pub(super) async fn handle_exec_sandbox_interactive(
     });
 
     Ok(Response::new(ReceiverStream::new(rx)))
+}
+
+fn terminal_home_key(
+    key: Option<&tonic::metadata::MetadataValue<tonic::metadata::Ascii>>,
+    principal: &crate::auth::principal::Principal,
+) -> Result<Vec<u8>, Status> {
+    use crate::auth::identity::IdentityProvider;
+    use crate::auth::principal::Principal;
+
+    let Some(key) = key else {
+        return Ok(Vec::new());
+    };
+    let Principal::User(user) = principal else {
+        return Err(Status::permission_denied(
+            "terminal home requires a user principal",
+        ));
+    };
+    let mut selector = [0u8; openshell_core::ISOLATED_TERMINAL_HOME_KEY_BYTES];
+    hex::decode_to_slice(key.as_encoded_bytes(), &mut selector)
+        .map_err(|_| Status::invalid_argument("invalid terminal home key"))?;
+    // The application asserts its end user. Scope that assertion to the
+    // gateway-authenticated caller so other gateway clients cannot reuse it.
+    let mut hash = Sha256::new();
+    hash.update(b"openshell-terminal-home-v1\0");
+    hash.update(match user.identity.provider {
+        IdentityProvider::Oidc => b"oidc\0".as_slice(),
+        IdentityProvider::Mtls => b"mtls\0".as_slice(),
+        IdentityProvider::CloudflareAccess => b"cloudflare-access\0".as_slice(),
+        IdentityProvider::LocalDev => b"local\0".as_slice(),
+    });
+    hash.update(user.identity.subject.as_bytes());
+    hash.update(selector);
+    Ok(hash.finalize().to_vec())
 }
 
 // ---------------------------------------------------------------------------
@@ -3427,6 +3463,38 @@ mod tests {
                 assert_eq!(result.unwrap_err().code(), tonic::Code::InvalidArgument);
             }
         }
+    }
+
+    #[test]
+    fn terminal_home_key_is_scoped_to_the_authenticated_caller() {
+        use crate::auth::identity::{Identity, IdentityProvider};
+        use crate::auth::principal::{Principal, UserPrincipal};
+
+        let client = |subject: &str| {
+            Principal::User(UserPrincipal {
+                identity: Identity {
+                    subject: subject.to_owned(),
+                    display_name: None,
+                    roles: Vec::new(),
+                    scopes: Vec::new(),
+                    provider: IdentityProvider::Mtls,
+                },
+            })
+        };
+        let selector = hex::encode([1; openshell_core::ISOLATED_TERMINAL_HOME_KEY_BYTES])
+            .parse()
+            .unwrap();
+        let client_a = client("client-a");
+        let client_b = client("client-b");
+        let key = terminal_home_key(Some(&selector), &client_a).unwrap();
+        assert_eq!(key, terminal_home_key(Some(&selector), &client_a).unwrap());
+        assert_ne!(key, terminal_home_key(Some(&selector), &client_b).unwrap());
+        assert_eq!(
+            terminal_home_key(Some(&selector), &Principal::Anonymous)
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
     }
 
     #[tokio::test]

@@ -280,15 +280,24 @@ async fn handle_connection(
     );
     if isolated {
         let read_startup = async {
-            let len = stream.read_u16().await? as usize;
+            let header = stream.read_u16().await?;
+            let flag = openshell_core::ISOLATED_TERMINAL_HOME_FLAG;
+            let len = usize::from(header & !flag);
             if len > openshell_core::MAX_ISOLATED_TERMINAL_STARTUP_BYTES {
                 return Err(std::io::Error::other(
                     "isolated terminal startup data is too large",
                 ));
             }
+            let home_key = if header & flag == 0 {
+                None
+            } else {
+                let mut key = [0u8; openshell_core::ISOLATED_TERMINAL_HOME_KEY_BYTES];
+                stream.read_exact(&mut key).await?;
+                Some(key)
+            };
             let mut data = vec![0; len];
             stream.read_exact(&mut data).await?;
-            Ok::<_, std::io::Error>(data)
+            Ok::<_, std::io::Error>((data, home_key))
         };
         handler.isolated_startup = Some(
             tokio::time::timeout(Duration::from_secs(5), read_startup)
@@ -331,7 +340,10 @@ struct SshHandler {
     resolved_identity: ResolvedProcessIdentity,
     enforcement_mode: ProcessEnforcementMode,
     isolated_connection: bool,
-    isolated_startup: Option<Vec<u8>>,
+    isolated_startup: Option<(
+        Vec<u8>,
+        Option<[u8; openshell_core::ISOLATED_TERMINAL_HOME_KEY_BYTES]>,
+    )>,
     channels: HashMap<ChannelId, ChannelState>,
 }
 
@@ -702,11 +714,12 @@ impl SshHandler {
             .pty_request
             .take()
             .ok_or_else(|| anyhow::anyhow!("isolated terminal requires a PTY"))?;
-        let startup = self
+        let (startup, home_key) = self
             .isolated_startup
             .take()
             .ok_or_else(|| anyhow::anyhow!("isolated terminal requires a private relay"))?;
-        let terminal = IsolatedTerminal::create(self.enforcement_mode, &startup)?;
+        let terminal =
+            IsolatedTerminal::create(self.enforcement_mode, &startup, home_key.as_ref())?;
         let pty_shell = spawn_pty_shell(
             &self.policy,
             &self.workspace,
@@ -1011,12 +1024,16 @@ fn spawn_pty_shell(
         #[cfg(target_os = "linux")]
         PtyCommand::Isolated(terminal) => {
             let (policy, identity) = terminal.process_policy(policy);
-            let user = identity.uid().expect("isolated terminal UID").to_string();
+            let user = terminal.user().to_owned();
             let home = terminal
                 .home()
                 .to_str()
                 .ok_or_else(|| anyhow::anyhow!("invalid isolated terminal home path"))?;
-            cmd.args(["--noprofile", "--norc", "-i"]).current_dir(home);
+            cmd.arg("--noprofile");
+            if !terminal.is_persistent() {
+                cmd.arg("--norc");
+            }
+            cmd.arg("-i").current_dir(home);
             (policy, identity, user, home.to_string())
         }
     };
