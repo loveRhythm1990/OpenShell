@@ -104,6 +104,11 @@ pub async fn run_process(
         )?;
     }
 
+    #[cfg(target_os = "linux")]
+    if enforcement_mode == ProcessEnforcementMode::PrivilegedSidecar {
+        crate::isolated_terminal::prepare_personal_homes();
+    }
+
     // Eagerly fetch initial settings and install the agent skill if the
     // proposals flag is on at startup, rather than waiting for the policy
     // poll loop's first tick. In offline/file-mode there is no gateway, so

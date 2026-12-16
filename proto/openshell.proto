@@ -2170,6 +2170,8 @@ message SshRelayTarget {}
 
 message IsolatedTerminalRelayTarget {
   bytes startup_data = 1 [(openshell.options.v1.secret) = true];
+  // Gateway-scoped key for a personal home on this sandbox's persistent volume.
+  bytes home_key = 2 [(openshell.options.v1.secret) = true];
 }
 
 // TCP target dialed by the supervisor from inside the sandbox.

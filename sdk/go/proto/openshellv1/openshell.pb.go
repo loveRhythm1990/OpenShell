@@ -9864,8 +9864,10 @@ func (*SshRelayTarget) Descriptor() ([]byte, []int) {
 }
 
 type IsolatedTerminalRelayTarget struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	StartupData   []byte                 `protobuf:"bytes,1,opt,name=startup_data,json=startupData,proto3" json:"startup_data,omitempty"`
+	state       protoimpl.MessageState `protogen:"open.v1"`
+	StartupData []byte                 `protobuf:"bytes,1,opt,name=startup_data,json=startupData,proto3" json:"startup_data,omitempty"`
+	// Gateway-scoped key for a personal home on this sandbox's persistent volume.
+	HomeKey       []byte `protobuf:"bytes,2,opt,name=home_key,json=homeKey,proto3" json:"home_key,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -9903,6 +9905,13 @@ func (*IsolatedTerminalRelayTarget) Descriptor() ([]byte, []int) {
 func (x *IsolatedTerminalRelayTarget) GetStartupData() []byte {
 	if x != nil {
 		return x.StartupData
+	}
+	return nil
+}
+
+func (x *IsolatedTerminalRelayTarget) GetHomeKey() []byte {
+	if x != nil {
+		return x.HomeKey
 	}
 	return nil
 }
@@ -14146,9 +14155,10 @@ const file_openshell_proto_rawDesc = "" +
 	"\n" +
 	"service_id\x18\x05 \x01(\tR\tserviceIdB\b\n" +
 	"\x06target\"\x10\n" +
-	"\x0eSshRelayTarget\"F\n" +
+	"\x0eSshRelayTarget\"g\n" +
 	"\x1bIsolatedTerminalRelayTarget\x12'\n" +
-	"\fstartup_data\x18\x01 \x01(\fB\x04\x88\xb5\x18\x01R\vstartupData\"8\n" +
+	"\fstartup_data\x18\x01 \x01(\fB\x04\x88\xb5\x18\x01R\vstartupData\x12\x1f\n" +
+	"\bhome_key\x18\x02 \x01(\fB\x04\x88\xb5\x18\x01R\ahomeKey\"8\n" +
 	"\x0eTcpRelayTarget\x12\x12\n" +
 	"\x04host\x18\x01 \x01(\tR\x04host\x12\x12\n" +
 	"\x04port\x18\x02 \x01(\rR\x04port\"*\n" +

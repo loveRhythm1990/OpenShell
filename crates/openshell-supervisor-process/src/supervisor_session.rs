@@ -715,9 +715,15 @@ async fn open_target(
             if credentials.uid() != 0 {
                 return Err("isolated terminal socket peer must be root".into());
             }
-            stream
-                .write_u16(u16::try_from(target.startup_data.len())?)
-                .await?;
+            let mut len = u16::try_from(target.startup_data.len())?;
+            if !target.home_key.is_empty() {
+                if target.home_key.len() != openshell_core::ISOLATED_TERMINAL_HOME_KEY_BYTES {
+                    return Err("invalid terminal home key length".into());
+                }
+                len |= openshell_core::ISOLATED_TERMINAL_HOME_FLAG;
+            }
+            stream.write_u16(len).await?;
+            stream.write_all(&target.home_key).await?;
             stream.write_all(&target.startup_data).await?;
             Ok(Box::new(stream))
         }
@@ -1158,6 +1164,7 @@ mod ocsf_event_tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn isolated_terminal_sidecar_checks_credentials_before_writing_startup() {
+        let home_key = [7; openshell_core::ISOLATED_TERMINAL_HOME_KEY_BYTES];
         let socket = std::path::PathBuf::from(format!("@openshell-test-{}", uuid::Uuid::new_v4()));
         let isolated = crate::unix_socket::isolated_terminal_path(&socket);
         let path = crate::unix_socket::runtime_path(&isolated);
@@ -1166,6 +1173,7 @@ mod ocsf_event_tests {
             target: Some(relay_open::Target::IsolatedTerminal(
                 openshell_core::proto::IsolatedTerminalRelayTarget {
                     startup_data: b"fixture-startup".to_vec(),
+                    home_key: home_key.to_vec(),
                 },
             )),
             ..Default::default()
@@ -1185,7 +1193,13 @@ mod ocsf_event_tests {
         let (mut connection, _) = listener.accept().await.unwrap();
         if nix::unistd::geteuid().is_root() {
             let stream = verified.expect("expected the authenticated root supervisor");
-            assert_eq!(connection.read_u16().await.unwrap(), 15);
+            assert_eq!(
+                connection.read_u16().await.unwrap(),
+                15 | openshell_core::ISOLATED_TERMINAL_HOME_FLAG
+            );
+            let mut key = [0; openshell_core::ISOLATED_TERMINAL_HOME_KEY_BYTES];
+            connection.read_exact(&mut key).await.unwrap();
+            assert_eq!(key, home_key);
             let mut body = [0; 15];
             connection.read_exact(&mut body).await.unwrap();
             assert_eq!(&body, b"fixture-startup");
@@ -1208,6 +1222,7 @@ mod ocsf_event_tests {
             target: Some(relay_open::Target::IsolatedTerminal(
                 openshell_core::proto::IsolatedTerminalRelayTarget {
                     startup_data: b"test-only".to_vec(),
+                    home_key: Vec::new(),
                 },
             )),
             ..Default::default()

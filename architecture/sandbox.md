@@ -53,9 +53,9 @@ paths, such as proxy support files or GPU device paths when a GPU is present.
 
 The interactive exec stream can start an isolated Bash session through an
 explicit start frame. A supporting privileged Linux supervisor gives each
-session a reserved UID and GID and a private home under a root-owned runtime
-directory. The shell starts there without shared Bash profiles, provider
-credentials, or workload environment variables. It retains the sandbox's
+session a reserved UID and GID and a private working directory. The shell
+starts with its own home and without provider credentials or workload
+environment variables. It retains the sandbox's
 network and filesystem policy and requires Landlock enforcement. Existing
 workspace files remain subject to the sandbox policy and Unix permissions.
 Combined mode uses a root-only Unix socket. An operator can approve one
@@ -67,13 +67,28 @@ abstract socket and checks the launcher UID and the PID from the authenticated
 control connection before sending startup data. The isolated listener checks
 the connecting root UID before consuming those bytes.
 
-The process supervisor writes the data to a file owned by the isolated identity with mode
-`0600`. The shell receives the file path in `OPENSHELL_TERMINAL_STARTUP_FILE`.
+An authenticated terminal client can send a stable user selector in
+`x-openshell-terminal-home`. The gateway scopes the selector to its verified
+caller. Newly created Kubernetes sandboxes with persistent workspace storage
+and isolated sidecar terminals can reuse a personal home and its UID and GID.
+The workspace and the homes occupy separate subdirectories on the workspace
+PVC. Temporary and persistent sessions use disjoint UID and GID ranges,
+including while a replacement pod waits for the old supervisor to release
+the volume lock. A root-owned parent per account protects its files from the agent and
+other accounts even if the account widens its own file modes. Existing
+pod templates continue to use temporary homes. The private storage requires
+a filesystem that preserves Unix ownership and permissions on reattachment.
+The initial setup creates a permission marker once. A missing or altered
+marker blocks personal sessions without resetting the workspace.
+
+The process supervisor writes the startup data to a separate temporary
+file with mode `0600`. The shell receives its path in
+`OPENSHELL_TERMINAL_STARTUP_FILE`. That file is removed at session teardown.
 
 The gateway opens a dedicated SSH subsystem for this mode. An incompatible
 supervisor rejects the subsystem without opening a regular shell. An older
 gateway rejects the start frame. The stream has a bounded lifetime, and the
-supervisor keeps the home while the shell runs.
+supervisor keeps temporary homes while the shell runs.
 
 ## Network and Inference
 

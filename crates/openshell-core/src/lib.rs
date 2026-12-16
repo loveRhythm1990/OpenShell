@@ -75,5 +75,9 @@ pub const FILE_DESCRIPTOR_SET: &[u8] = include_bytes!(env!("OPENSHELL_DESCRIPTOR
 /// SSH subsystem used for explicitly isolated interactive terminals.
 pub const ISOLATED_TERMINAL_SUBSYSTEM: &str = "isolated-terminal@openshell.dev";
 pub const MAX_ISOLATED_TERMINAL_STARTUP_BYTES: usize = 4096;
+/// The local relay prepends a 32-byte home key when this length bit is set.
+pub const ISOLATED_TERMINAL_HOME_FLAG: u16 = 1 << 15;
+pub const ISOLATED_TERMINAL_HOME_KEY_BYTES: usize = 32;
+pub const ISOLATED_TERMINAL_HOME_MOUNT: &str = "/openshell-terminal-homes";
 /// Child environment variable containing the path of the private startup file.
 pub const ISOLATED_TERMINAL_STARTUP_FILE: &str = "OPENSHELL_TERMINAL_STARTUP_FILE";

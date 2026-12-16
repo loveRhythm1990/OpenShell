@@ -464,6 +464,8 @@ const WORKSPACE_MOUNT_PATH: &str = "/sandbox";
 /// path so the init container can see the image's original `/sandbox` and
 /// copy it into the PVC.
 const WORKSPACE_INIT_MOUNT_PATH: &str = "/workspace-pvc";
+const WORKSPACE_DATA_SUBPATH: &str = "workspace-data";
+const TERMINAL_HOME_SUBPATH: &str = "terminal-homes";
 
 /// Name of the init container that seeds the workspace PVC.
 const WORKSPACE_INIT_CONTAINER_NAME: &str = "workspace-init";
@@ -3572,6 +3574,7 @@ fn apply_workspace_persistence(
     image_pull_policy: &str,
     sandbox_uid: u32,
     sandbox_gid: u32,
+    personal_terminal_homes: bool,
 ) {
     let Some(spec) = pod_template.get_mut("spec").and_then(|v| v.as_object_mut()) else {
         return;
@@ -3584,6 +3587,14 @@ fn apply_workspace_persistence(
         .or_insert_with(|| serde_json::json!({}));
     if let Some(pod_sc_obj) = pod_sc.as_object_mut() {
         pod_sc_obj.insert("fsGroup".to_string(), serde_json::json!(sandbox_gid));
+        if personal_terminal_homes {
+            // Reapplying fsGroup recursively would rewrite personal file
+            // modes (including private keys) on every pod restart.
+            pod_sc_obj.insert(
+                "fsGroupChangePolicy".to_string(),
+                serde_json::json!("OnRootMismatch"),
+            );
+        }
     }
 
     // 1. Add workspace volume mount to the agent container
@@ -3604,10 +3615,19 @@ fn apply_workspace_persistence(
                 .or_insert_with(|| serde_json::json!([]))
                 .as_array_mut();
             if let Some(volume_mounts) = volume_mounts {
-                volume_mounts.push(serde_json::json!({
+                let mut workspace_mount = serde_json::json!({
                     "name": WORKSPACE_VOLUME_NAME,
                     "mountPath": WORKSPACE_MOUNT_PATH
-                }));
+                });
+                if personal_terminal_homes {
+                    workspace_mount["subPath"] = serde_json::json!(WORKSPACE_DATA_SUBPATH);
+                    volume_mounts.push(serde_json::json!({
+                        "name": WORKSPACE_VOLUME_NAME,
+                        "mountPath": openshell_core::ISOLATED_TERMINAL_HOME_MOUNT,
+                        "subPath": TERMINAL_HOME_SUBPATH
+                    }));
+                }
+                volume_mounts.push(workspace_mount);
             }
         }
     }
@@ -3650,15 +3670,35 @@ fn apply_workspace_persistence(
         // The inner `[ -d ... ]` guard handles custom images that don't have
         // a /sandbox directory — the copy is skipped but the sentinel is
         // still written so subsequent starts are instant.
+        let (prepare, data_path) = if personal_terminal_homes {
+            let data = format!("{WORKSPACE_INIT_MOUNT_PATH}/{WORKSPACE_DATA_SUBPATH}");
+            let homes = format!("{WORKSPACE_INIT_MOUNT_PATH}/{TERMINAL_HOME_SUBPATH}");
+            // The volume root is never mounted inside either sandbox child.
+            // Initialize the private sibling before mounting the subpaths.
+            let setup = format!(
+                "set -e; test ! -L {data}; test ! -L {homes}; \
+                 if [ ! -d {data} ]; then install -d -m 2775 -g {sandbox_gid} {data}; fi; \
+                 if [ ! -d {homes} ]; then \
+                   stage=$(mktemp -d {homes}.XXXXXXXXXX); \
+                   trap 'rm -rf \"$stage\"' 0; \
+                   install -m 0400 -g 0 /dev/null \"$stage/.permissions\"; \
+                   mv -T \"$stage\" {homes}; \
+                   trap - 0; \
+                 fi; "
+            );
+            (setup, data)
+        } else {
+            (String::new(), WORKSPACE_INIT_MOUNT_PATH.to_owned())
+        };
         let copy_cmd = format!(
-            "if [ ! -f {WORKSPACE_INIT_MOUNT_PATH}/{WORKSPACE_SENTINEL} ]; then \
+            "{prepare}if [ ! -f {data_path}/{WORKSPACE_SENTINEL} ]; then \
                if [ -d {WORKSPACE_MOUNT_PATH} ]; then \
                  tmp=$(mktemp -d) && trap 'rm -rf \"$tmp\"' 0 && \
                    (cd {WORKSPACE_MOUNT_PATH} && find . -mindepth 1 -maxdepth 1 -print0 > \"$tmp/entries\" && \
                      tar --owner={sandbox_uid} --group={sandbox_gid} --numeric-owner -cf \"$tmp/archive\" --null -T \"$tmp/entries\") && \
-                   tar -C {WORKSPACE_INIT_MOUNT_PATH} --numeric-owner --no-same-permissions --touch -xf \"$tmp/archive\"; \
+                   tar -C {data_path} --numeric-owner --no-same-permissions --touch -xf \"$tmp/archive\"; \
                fi && \
-               touch {WORKSPACE_INIT_MOUNT_PATH}/{WORKSPACE_SENTINEL}; \
+               touch {data_path}/{WORKSPACE_SENTINEL}; \
              fi"
         );
 
@@ -4319,6 +4359,14 @@ fn sandbox_template_to_k8s_with_validated_config(
 
     let mut result = serde_json::Value::Object(template_value);
 
+    let isolated_terminal = image == params.isolated_terminal_image
+        && !image.is_empty()
+        && params.process_binary_aware_network_policy
+        && !use_user_namespaces
+        && runtime_class_name.is_none()
+        && !has_custom_annotations
+        && driver_config.containers.agent.volume_mounts.is_empty()
+        && gpu_requirements.is_none();
     match params.topology {
         SupervisorTopology::Combined => {
             apply_supervisor_sideload_with_params(&mut result, params);
@@ -4328,14 +4376,7 @@ fn sandbox_template_to_k8s_with_validated_config(
                 &mut result,
                 &template.environment,
                 spec_environment,
-                image == params.isolated_terminal_image
-                    && !image.is_empty()
-                    && params.process_binary_aware_network_policy
-                    && !use_user_namespaces
-                    && runtime_class_name.is_none()
-                    && !has_custom_annotations
-                    && driver_config.containers.agent.volume_mounts.is_empty()
-                    && gpu_requirements.is_none(),
+                isolated_terminal,
                 params,
             );
         }
@@ -4351,6 +4392,7 @@ fn sandbox_template_to_k8s_with_validated_config(
             params.image_pull_policy,
             params.sandbox_uid,
             params.sandbox_gid,
+            params.topology == SupervisorTopology::Sidecar && isolated_terminal,
         );
     }
 
@@ -7304,6 +7346,21 @@ mod tests {
         let manifest = render(&SandboxTemplate::default(), &params);
         let agent = &manifest["spec"]["containers"][0];
         let network = &manifest["spec"]["containers"][1];
+        let agent_mounts = agent["volumeMounts"].as_array().unwrap();
+        assert!(agent_mounts.iter().any(|mount| {
+            mount["name"] == WORKSPACE_VOLUME_NAME
+                && mount["mountPath"] == WORKSPACE_MOUNT_PATH
+                && mount["subPath"] == WORKSPACE_DATA_SUBPATH
+        }));
+        assert!(agent_mounts.iter().any(|mount| {
+            mount["name"] == WORKSPACE_VOLUME_NAME
+                && mount["mountPath"] == openshell_core::ISOLATED_TERMINAL_HOME_MOUNT
+                && mount["subPath"] == TERMINAL_HOME_SUBPATH
+        }));
+        assert_eq!(
+            manifest["spec"]["securityContext"]["fsGroupChangePolicy"],
+            "OnRootMismatch"
+        );
         assert_eq!(agent["image"], image);
         assert_eq!(agent["securityContext"]["runAsUser"], 0);
         assert_eq!(agent["securityContext"]["allowPrivilegeEscalation"], false);
@@ -8346,6 +8403,7 @@ mod tests {
             "IfNotPresent",
             1000, // sandbox_uid
             1000, // sandbox_gid
+            false,
         );
 
         // Init container
@@ -8406,6 +8464,7 @@ mod tests {
             "IfNotPresent",
             1000,
             1000,
+            false,
         );
 
         let init_image = pod_template["spec"]["initContainers"][0]["image"]
@@ -8432,7 +8491,14 @@ mod tests {
         let owner = fs::metadata(&source).unwrap();
         let mut template =
             serde_json::json!({"spec":{"containers":[{"name":"agent","image":"test"}]}});
-        apply_workspace_persistence(&mut template, "test", "Always", owner.uid(), owner.gid());
+        apply_workspace_persistence(
+            &mut template,
+            "test",
+            "Always",
+            owner.uid(),
+            owner.gid(),
+            false,
+        );
         let script = template["spec"]["initContainers"][0]["command"][2]
             .as_str()
             .unwrap()
@@ -8465,6 +8531,55 @@ mod tests {
         assert_eq!(fs::read_to_string(&nested).unwrap(), "user data");
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn personal_workspace_init_preserves_both_trees_on_restart() {
+        use std::fs;
+        use std::os::unix::fs::MetadataExt;
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        let volume = root.path().join("volume");
+        fs::create_dir(&source).unwrap();
+        if fs::metadata(&source).unwrap().uid() != 0 {
+            return;
+        }
+        fs::create_dir(&volume).unwrap();
+        fs::write(source.join("tool"), "seed").unwrap();
+        let mut template = serde_json::json!({"spec":{"containers":[{"name":"agent"}]}});
+        apply_workspace_persistence(&mut template, "test", "Always", 1000, 1000, true);
+        let script = template["spec"]["initContainers"][0]["command"][2]
+            .as_str()
+            .unwrap()
+            .replace(WORKSPACE_INIT_MOUNT_PATH, "./volume")
+            .replace(WORKSPACE_MOUNT_PATH, "./source");
+        let run = || {
+            std::process::Command::new("sh")
+                .args(["-c", &script])
+                .current_dir(root.path())
+                .status()
+                .unwrap()
+                .success()
+        };
+        assert!(run());
+        let tool = volume.join(WORKSPACE_DATA_SUBPATH).join("tool");
+        let homes = volume.join(TERMINAL_HOME_SUBPATH);
+        let marker = homes.join(".permissions");
+        assert_eq!(fs::metadata(&tool).unwrap().uid(), 1000);
+        assert_eq!(fs::read_to_string(&tool).unwrap(), "seed");
+        assert_eq!(fs::metadata(&marker).unwrap().mode() & 0o777, 0o400);
+        fs::write(&tool, "work in progress").unwrap();
+        let profile = homes.join("user-profile");
+        fs::write(&profile, "user preferences").unwrap();
+        assert!(run());
+        assert_eq!(fs::read_to_string(&tool).unwrap(), "work in progress");
+        assert_eq!(fs::read_to_string(&profile).unwrap(), "user preferences");
+        // A missing marker on existing data must not be manufactured anew
+        // on reattach. Only the supervisor may decide to enable these homes.
+        fs::remove_file(&marker).unwrap();
+        assert!(run());
+        assert!(!marker.exists());
+    }
+
     #[test]
     fn workspace_init_command_checks_sentinel() {
         let mut pod_template = serde_json::json!({
@@ -8476,7 +8591,7 @@ mod tests {
             }
         });
 
-        apply_workspace_persistence(&mut pod_template, "img:latest", "Always", 1000, 1000);
+        apply_workspace_persistence(&mut pod_template, "img:latest", "Always", 1000, 1000, false);
 
         let cmd = pod_template["spec"]["initContainers"][0]["command"]
             .as_array()
@@ -8515,7 +8630,7 @@ mod tests {
             }
         });
 
-        apply_workspace_persistence(&mut pod_template, "img:latest", "Always", 1234, 5678);
+        apply_workspace_persistence(&mut pod_template, "img:latest", "Always", 1234, 5678, false);
 
         let script = pod_template["spec"]["initContainers"][0]["command"][2]
             .as_str()
