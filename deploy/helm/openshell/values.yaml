@@ -63,8 +63,8 @@ supervisor:
     # inspection capabilities, and enforces endpoint/L7 policy without matching
     # policy.binaries.
     processBinaryAwareNetworkPolicy: true
-    # -- Exact digest-pinned agent image approved for isolated browser terminals in binary-aware sidecar mode.
-    isolatedTerminalImage: ""
+    # -- Enable isolated terminals for new managed Runners using the exact server.sandboxImage in binary-aware sidecar mode. Use immutable release tags or a digest.
+    isolatedTerminalEnabled: false
 
 # -- Operator-owned corporate forward proxy for policy-approved TLS egress
 # from Kubernetes sandboxes. The workload cannot select or override it.

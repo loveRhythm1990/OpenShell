@@ -224,14 +224,42 @@ tests:
           path: data["gateway.toml"]
           pattern: '(?ms)\[openshell\.drivers\.kubernetes\.sidecar\].*?process_binary_aware_network_policy\s*=\s*false'
 
-  - it: renders the operator-approved image for isolated sidecar terminals
+  - it: leaves the isolated terminal launcher disabled by default
+    template: templates/gateway-config.yaml
+    asserts:
+      - notMatchRegex:
+          path: data["gateway.toml"]
+          pattern: 'isolated_terminal_'
+
+  - it: opts into the default Runner image without a second image pin
     template: templates/gateway-config.yaml
     set:
-      supervisor.sidecar.isolatedTerminalImage: registry.example/runner@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+      supervisor.topology: sidecar
+      server.sandboxImage: registry.example/runner:v2
+      supervisor.sidecar.isolatedTerminalEnabled: true
     asserts:
       - matchRegex:
           path: data["gateway.toml"]
-          pattern: '(?ms)\[openshell\.drivers\.kubernetes\.sidecar\].*?isolated_terminal_image\s*=\s*"registry\.example/runner@sha256:[a-f0-9]{64}"'
+          pattern: '(?ms)\[openshell\.drivers\.kubernetes\.sidecar\].*?isolated_terminal_enabled\s*=\s*true'
+      - notMatchRegex:
+          path: data["gateway.toml"]
+          pattern: 'isolated_terminal_image'
+
+  - it: refuses to enable a launcher in combined mode
+    template: templates/statefulset.yaml
+    set:
+      supervisor.sidecar.isolatedTerminalEnabled: true
+    asserts:
+      - failedTemplate:
+          errorMessage: "isolatedTerminalEnabled requires binary-aware sidecar mode without Pod user namespaces"
+
+  - it: rejects the retired pin without silently expanding its trust scope
+    template: templates/statefulset.yaml
+    set:
+      supervisor.sidecar.isolatedTerminalImage: registry.example/runner@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+    asserts:
+      - failedTemplate:
+          errorMessage: "Remove supervisor.sidecar.isolatedTerminalImage and review the default Runner image before enabling isolatedTerminalEnabled"
 
   - it: configures managed SSH isolation with the gateway peer
     template: templates/gateway-config.yaml

@@ -1849,6 +1849,10 @@ default_image = "ghcr.io/nvidia/openshell/sandbox:1.0"
 
 [openshell.drivers.kubernetes]
 namespace = "agents"
+topology = "sidecar"
+
+[openshell.drivers.kubernetes.sidecar]
+isolated_terminal_enabled = true
 "#,
         );
         let merged = crate::config_file::driver_table(
@@ -1861,6 +1865,8 @@ namespace = "agents"
             .expect("merged table deserializes");
         assert_eq!(parsed.default_image, "ghcr.io/nvidia/openshell/sandbox:1.0");
         assert_eq!(parsed.namespace, "agents");
+        assert!(parsed.sidecar.isolated_terminal_enabled);
+        parsed.validate_sidecar_isolated_terminal().unwrap();
     }
 
     #[test]

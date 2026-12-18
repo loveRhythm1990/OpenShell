@@ -149,9 +149,9 @@ pub struct KubernetesSidecarConfig {
     /// drops the extra `/proc` inspection permissions, and evaluates
     /// endpoint/L7 policy without matching `policy.binaries`.
     pub process_binary_aware_network_policy: bool,
-    /// Exact, digest-pinned image approved to host the isolated terminal
-    /// launcher in its agent container. An empty value disables the launcher.
-    pub isolated_terminal_image: String,
+    /// Allow managed Runners with the operator-selected default image to host
+    /// the isolated terminal launcher. Disabled unless explicitly opted in.
+    pub isolated_terminal_enabled: bool,
 }
 
 impl Default for KubernetesSidecarConfig {
@@ -159,9 +159,28 @@ impl Default for KubernetesSidecarConfig {
         Self {
             proxy_uid: DEFAULT_PROXY_UID,
             process_binary_aware_network_policy: true,
-            isolated_terminal_image: String::new(),
+            isolated_terminal_enabled: false,
         }
     }
+}
+
+// Never normalize abbreviated names into a trusted registry. Require either a
+// release tag or a SHA-256 digest. Repository writers must be platform-only.
+fn runner_release(image: &str) -> Option<oci_spec::distribution::Reference> {
+    let reference = image.parse::<oci_spec::distribution::Reference>().ok()?;
+    if reference.whole() != image || reference.tag() == Some("latest") {
+        return None;
+    }
+    if let Some(digest) = reference.digest() {
+        let hex = digest.strip_prefix("sha256:")?;
+        if !hex
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        {
+            return None;
+        }
+    }
+    Some(reference)
 }
 
 impl KubernetesSidecarConfig {
@@ -509,30 +528,22 @@ impl KubernetesComputeConfig {
         self.sidecar.validate_proxy_uid()
     }
 
-    /// Validate the optional platform-owned isolated terminal image.
+    /// Only the operator may opt the default Runner image into root launch.
     pub fn validate_sidecar_isolated_terminal(&self) -> Result<(), String> {
-        let image = &self.sidecar.isolated_terminal_image;
-        if image.is_empty() {
+        if !self.sidecar.isolated_terminal_enabled {
             return Ok(());
         }
-
-        let pinned = image.rsplit_once("@sha256:").is_some_and(|(name, digest)| {
-            !name.is_empty()
-                && !name.contains('@')
-                && !name.chars().any(char::is_whitespace)
-                && digest.len() == 64
-                && digest
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
-        });
-        if !pinned {
-            return Err("sidecar.isolated_terminal_image must be pinned by SHA-256 digest".into());
+        if runner_release(&self.default_image).is_none() {
+            return Err("sidecar.isolated_terminal_enabled requires a fully qualified default_image with a non-latest release tag or SHA-256 digest".into());
+        }
+        if self.image_pull_policy == "Never" {
+            return Err("sidecar.isolated_terminal_enabled requires registry access and cannot use image_pull_policy Never".into());
         }
         if self.topology != SupervisorTopology::Sidecar
             || !self.sidecar.process_binary_aware_network_policy
             || self.enable_user_namespaces
         {
-            return Err("sidecar.isolated_terminal_image requires binary-aware sidecar mode without pod user namespaces".into());
+            return Err("sidecar.isolated_terminal_enabled requires binary-aware sidecar mode without pod user namespaces".into());
         }
         Ok(())
     }
@@ -1061,18 +1072,34 @@ mod tests {
     }
 
     #[test]
-    fn sidecar_isolated_terminal_requires_an_operator_pinned_supported_image() {
+    fn sidecar_isolated_terminal_requires_a_trusted_default_and_strict_topology() {
         let mut cfg = KubernetesComputeConfig {
             topology: SupervisorTopology::Sidecar,
             ..Default::default()
         };
         assert!(cfg.validate_sidecar_isolated_terminal().is_ok());
 
-        cfg.sidecar.isolated_terminal_image = "registry.example/runner:latest".into();
+        assert!(!cfg.sidecar.isolated_terminal_enabled);
+        cfg.sidecar.isolated_terminal_enabled = true;
+        for image in [
+            "",
+            "runner:v1",
+            "registry.example/runner",
+            "registry.example/runner:latest",
+            "registry.example/runner@sha256:abcd",
+        ] {
+            cfg.default_image = image.into();
+            assert!(cfg.validate_sidecar_isolated_terminal().is_err(), "{image}");
+        }
+        cfg.default_image = "registry.example/runner:v1".into();
+        assert!(cfg.validate_sidecar_isolated_terminal().is_ok());
+        cfg.image_pull_policy = "Never".into();
         assert!(cfg.validate_sidecar_isolated_terminal().is_err());
-
-        cfg.sidecar.isolated_terminal_image =
-            format!("registry.example/runner@sha256:{}", "a".repeat(64));
+        cfg.image_pull_policy = "IfNotPresent".into();
+        cfg.topology = SupervisorTopology::Combined;
+        assert!(cfg.validate_sidecar_isolated_terminal().is_err());
+        cfg.topology = SupervisorTopology::Sidecar;
+        cfg.default_image = format!("registry.example/runner@sha256:{}", "a".repeat(64));
         assert!(cfg.validate_sidecar_isolated_terminal().is_ok());
 
         cfg.sidecar.process_binary_aware_network_policy = false;

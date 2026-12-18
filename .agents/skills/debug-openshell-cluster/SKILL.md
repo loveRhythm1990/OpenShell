@@ -489,9 +489,10 @@ The shared state directory should preserve `sandbox_gid` inheritance
 bridging gateway relay requests. No `ssh.sock` file should appear in the shared
 state directory.
 
-If ordinary SSH works and isolated terminal requests fail, compare the
-digest-pinned `supervisor.sidecar.isolatedTerminalImage` with the agent image in
-the Sandbox Pod template. Check for caller annotations beyond the MOI
+If isolated terminal requests fail, inspect `IsolatedTerminalConfigured` in
+the Sandbox status. For new sidecars, verify
+`supervisor.sidecar.isolatedTerminalEnabled` and the `moi.sandbox/kind=runner` label.
+Compare the full `server.sandboxImage` with the Pod template agent image. Check for caller annotations beyond the MOI
 compute binding, resource, and lifecycle instance IDs. Eligible Pods have
 `OPENSHELL_SUPERVISOR_TOPOLOGY=sidecar-isolated-terminal` and a separate
 isolated terminal socket. Check the agent and network supervisor logs for

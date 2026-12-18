@@ -58,9 +58,13 @@ starts with its own home and without provider credentials or workload
 environment variables. It retains the sandbox's
 network and filesystem policy and requires Landlock enforcement. Existing
 workspace files remain subject to the sandbox policy and Unix permissions.
-Combined mode uses a root-only Unix socket. An operator can approve one
-digest-pinned Kubernetes agent image to launch isolated terminals in
-binary-aware sidecar mode. Its process supervisor stays inside the agent
+Combined mode uses a root-only Unix socket. Operators can opt the default
+Runner image into isolated terminals in binary-aware sidecar mode.
+The driver requires the managed Runner label and the exact operator-selected
+image at creation. Release tags must be immutable and platform-owned.
+Stop and start preserve the template. The `IsolatedTerminalConfigured`
+condition reports the stored sidecar mode independently of readiness.
+The process supervisor stays inside the agent
 container so the shell uses the same root filesystem. Workload and terminal
 children run under unprivileged identities. The network sidecar uses a separate
 abstract socket and checks the launcher UID and the PID from the authenticated

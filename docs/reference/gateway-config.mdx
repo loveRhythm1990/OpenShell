@@ -547,14 +547,27 @@ proxy_uid                      = 1337
 # inspection capabilities, and enforce endpoint/L7 policy without matching
 # policy.binaries.
 process_binary_aware_network_policy = true
-# Exact agent image approved to host the sidecar terminal launcher.
-# isolated_terminal_image = "registry.example/runner@sha256:<64-hex-digest>"
+# Opt in only for a dedicated, platform-owned Runner repository.
+isolated_terminal_enabled = false
 ```
 
-`isolated_terminal_image` defaults to empty. Set Helm
-`supervisor.sidecar.isolatedTerminalImage` to opt in. Use an operator-trusted
-image pinned to its digest. The driver enables the launcher for the exact
-image in binary-aware sidecar Pods that use the default Kubernetes runtime and
+Set Helm `supervisor.sidecar.isolatedTerminalEnabled` to `true` to enable the
+launcher on newly created MOI managed Runners. The driver requires the template
+label `moi.sandbox/kind=runner` and an exact match with the configured
+`server.sandboxImage` (driver `default_image`). The label only narrows eligibility.
+Ephemeral and pool templates do not receive the launcher. Other tags or digests
+from the same repository do not qualify.
+
+Use a fully qualified SHA-256 digest or an immutable, non-`latest` release tag.
+Only trusted platform publishers may write that release. The driver sets the
+agent and workspace init image pull policy to `Always` and rejects `Never`.
+Update MOI and the gateway default image together. During a mismatch new
+Runners use the standard sidecar and keep that mode after a restart. Existing
+Runners with a launcher keep it across default image changes.
+
+Remove the old `isolatedTerminalImage` pin before opting in. The chart rejects
+a nonempty pin to prevent an implicit expansion of trust. The launcher runs in
+binary-aware sidecar Pods that use the default Kubernetes runtime and
 workspace storage, without GPU or Pod user namespaces. The only supported
 caller annotations are MOI compute accounting metadata under `moi.matrixorigin.cn/`:
 `compute-binding-id`, `compute-resource-id`, and `lifecycle-instance-id`.
@@ -562,6 +575,10 @@ The launcher drops privileges before executing workload or terminal commands.
 The terminal uses the agent container's root filesystem under its own UID and
 the sandbox policy. This setting applies when the driver creates a Sandbox
 Pod template. Existing templates retain their original supervisor mode.
+Check `status.conditions` for `IsolatedTerminalConfigured` on Kubernetes
+sidecars. `True` describes the stored launcher configuration, including when
+stopped. It does not indicate a live session. Check readiness and the terminal
+handshake separately. An absent condition indicates unknown support.
 
 In managed workspace mode, the Kubernetes driver copies each explicitly named
 `image_pull_secrets` Secret from `namespace` into the managed workspace

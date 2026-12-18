@@ -209,7 +209,16 @@ data:
     proxy_uid                    = {{ .Values.supervisor.sidecar.proxyUid | default 1337 }}
     process_binary_aware_network_policy = {{ .Values.supervisor.sidecar.processBinaryAwareNetworkPolicy }}
     {{- if .Values.supervisor.sidecar.isolatedTerminalImage }}
-    isolated_terminal_image = {{ .Values.supervisor.sidecar.isolatedTerminalImage | quote }}
+    {{- fail "Remove supervisor.sidecar.isolatedTerminalImage and review the default Runner image before enabling isolatedTerminalEnabled" }}
+    {{- end }}
+    {{- if not (kindIs "bool" .Values.supervisor.sidecar.isolatedTerminalEnabled) }}
+    {{- fail "supervisor.sidecar.isolatedTerminalEnabled must be a boolean" }}
+    {{- end }}
+    {{- if .Values.supervisor.sidecar.isolatedTerminalEnabled }}
+    {{- if or (ne .Values.supervisor.topology "sidecar") (not .Values.supervisor.sidecar.processBinaryAwareNetworkPolicy) .Values.server.enableUserNamespaces }}
+    {{- fail "isolatedTerminalEnabled requires binary-aware sidecar mode without Pod user namespaces" }}
+    {{- end }}
+    isolated_terminal_enabled = true
     {{- end }}
 
     {{- if not $credentialDrivers }}

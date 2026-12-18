@@ -131,6 +131,7 @@ const SANDBOX_VERSIONS: &[&str] = &[SANDBOX_VERSION_V1BETA1, SANDBOX_VERSION_V1A
 pub const SANDBOX_KIND: &str = "Sandbox";
 const SANDBOX_POD_NAME_ANNOTATION: &str = "agents.x-k8s.io/pod-name";
 const SANDBOX_SUSPENDED_CONDITION: &str = "Suspended";
+const ISOLATED_TERMINAL_CONDITION: &str = "IsolatedTerminalConfigured";
 const SANDBOX_SUSPENDED_POD_NOT_OWNED_REASON: &str = "PodNotOwned";
 
 const GPU_RESOURCE_NAME: &str = "nvidia.com/gpu";
@@ -1448,7 +1449,7 @@ impl KubernetesComputeDriver {
                 .config
                 .sidecar
                 .process_binary_aware_network_policy,
-            isolated_terminal_image: &self.config.sidecar.isolated_terminal_image,
+            isolated_terminal_enabled: self.config.sidecar.isolated_terminal_enabled,
             https_proxy: self.config.https_proxy.as_deref(),
             no_proxy: self.config.no_proxy.as_deref(),
             proxy_auth_secret_name: self.config.proxy_auth_secret_name.as_deref(),
@@ -3785,7 +3786,7 @@ struct SandboxPodParams<'a> {
     unrestricted_network: bool,
     proxy_uid: u32,
     process_binary_aware_network_policy: bool,
-    isolated_terminal_image: &'a str,
+    isolated_terminal_enabled: bool,
     https_proxy: Option<&'a str>,
     no_proxy: Option<&'a str>,
     proxy_auth_secret_name: Option<&'a str>,
@@ -3829,7 +3830,7 @@ impl Default for SandboxPodParams<'_> {
             unrestricted_network: false,
             proxy_uid: DEFAULT_PROXY_UID,
             process_binary_aware_network_policy: true,
-            isolated_terminal_image: "",
+            isolated_terminal_enabled: false,
             https_proxy: None,
             no_proxy: None,
             proxy_auth_secret_name: None,
@@ -4169,12 +4170,33 @@ fn sandbox_template_to_k8s_with_validated_config(
     } else {
         &template.image
     };
+    // The kind only narrows the eligible workloads. It is caller-controlled
+    // and never authorizes a different image, even in the same repository.
+    // Existing Sandbox templates retain their original launcher on resume.
+    let isolated_terminal = params.isolated_terminal_enabled
+        && params.topology == SupervisorTopology::Sidecar
+        && inject_workspace
+        && template.labels.get("moi.sandbox/kind").map(String::as_str) == Some("runner")
+        && !image.is_empty()
+        && image == params.default_image
+        && params.process_binary_aware_network_policy
+        && !use_user_namespaces
+        && runtime_class_name.is_none()
+        && !has_custom_annotations
+        && driver_config.containers.agent.volume_mounts.is_empty()
+        && gpu_requirements.is_none();
+    // Revalidate the release with the platform registry even on a warm node.
+    let pull_policy = if isolated_terminal {
+        "Always"
+    } else {
+        params.image_pull_policy
+    };
     if !image.is_empty() {
         container.insert("image".to_string(), serde_json::json!(image));
-        if !params.image_pull_policy.is_empty() {
+        if !pull_policy.is_empty() {
             container.insert(
                 "imagePullPolicy".to_string(),
-                serde_json::json!(params.image_pull_policy),
+                serde_json::json!(pull_policy),
             );
         }
     }
@@ -4359,14 +4381,6 @@ fn sandbox_template_to_k8s_with_validated_config(
 
     let mut result = serde_json::Value::Object(template_value);
 
-    let isolated_terminal = image == params.isolated_terminal_image
-        && !image.is_empty()
-        && params.process_binary_aware_network_policy
-        && !use_user_namespaces
-        && runtime_class_name.is_none()
-        && !has_custom_annotations
-        && driver_config.containers.agent.volume_mounts.is_empty()
-        && gpu_requirements.is_none();
     match params.topology {
         SupervisorTopology::Combined => {
             apply_supervisor_sideload_with_params(&mut result, params);
@@ -4389,10 +4403,10 @@ fn sandbox_template_to_k8s_with_validated_config(
         apply_workspace_persistence(
             &mut result,
             image,
-            params.image_pull_policy,
+            pull_policy,
             params.sandbox_uid,
             params.sandbox_gid,
-            params.topology == SupervisorTopology::Sidecar && isolated_terminal,
+            isolated_terminal,
         );
     }
 
@@ -4759,13 +4773,41 @@ fn platform_config_struct(template: &SandboxTemplate, key: &str) -> Option<serde
     }
 }
 
+fn agent_topology(env: &[serde_json::Value]) -> Option<&str> {
+    env.iter()
+        .find(|entry| entry["name"] == openshell_core::sandbox_env::SUPERVISOR_TOPOLOGY)
+        .and_then(|entry| entry["value"].as_str())
+}
+
 fn status_from_object(obj: &DynamicObject) -> Option<SandboxStatus> {
     let status = obj.data.get("status")?;
     let status_obj = status.as_object()?;
 
-    let conditions = current_sandbox_conditions(obj)
+    // Report what this Sandbox actually retained across stop/start. Neither
+    // the current default image nor a controller condition proves live access.
+    let mut conditions: Vec<_> = current_sandbox_conditions(obj)
+        .filter(|condition| condition["type"] != ISOLATED_TERMINAL_CONDITION)
         .filter_map(condition_from_value)
         .collect();
+    let agent = &obj.data["spec"]["podTemplate"]["spec"]["containers"][0];
+    let topology = agent["env"].as_array().and_then(|env| agent_topology(env));
+    if let Some(
+        mode @ ("sidecar" | openshell_core::sandbox_env::SIDECAR_ISOLATED_TERMINAL_TOPOLOGY),
+    ) = topology
+    {
+        let isolated = mode == openshell_core::sandbox_env::SIDECAR_ISOLATED_TERMINAL_TOPOLOGY;
+        conditions.push(SandboxCondition {
+            r#type: ISOLATED_TERMINAL_CONDITION.to_owned(),
+            status: if isolated { "True" } else { "False" }.to_owned(),
+            reason: if isolated {
+                "IsolatedSidecar"
+            } else {
+                "StandardSidecar"
+            }
+            .to_owned(),
+            ..Default::default()
+        });
+    }
 
     Some(SandboxStatus {
         sandbox_name: status_obj
@@ -4988,10 +5030,8 @@ fn startup_credential_patch(
         .first_mut()
         .and_then(|container| container["env"].as_array_mut())
         .ok_or_else(invalid_template)?;
-    let privileged_sidecar = env.iter().any(|entry| {
-        entry["name"] == openshell_core::sandbox_env::SUPERVISOR_TOPOLOGY
-            && entry["value"] == openshell_core::sandbox_env::SIDECAR_ISOLATED_TERMINAL_TOPOLOGY
-    });
+    let privileged_sidecar = agent_topology(env)
+        == Some(openshell_core::sandbox_env::SIDECAR_ISOLATED_TERMINAL_TOPOLOGY);
     let snapshot_name = openshell_core::sandbox_env::USER_ENVIRONMENT;
     let mut snapshot_index = env
         .iter()
@@ -7324,12 +7364,172 @@ mod tests {
         );
     }
 
+    fn runner_template() -> SandboxTemplate {
+        SandboxTemplate {
+            labels: [("moi.sandbox/kind".to_owned(), "runner".to_owned())].into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn sidecar_isolated_terminal_skips_pool_ephemeral_and_unclassified_workloads() {
+        let params = SandboxPodParams {
+            topology: SupervisorTopology::Sidecar,
+            default_image: "registry.example/platform/runner:v1",
+            isolated_terminal_enabled: true,
+            ..SandboxPodParams::default()
+        };
+        for kind in [None, Some("ephemeral"), Some("pool-pristine")] {
+            let mut template = SandboxTemplate::default();
+            if let Some(kind) = kind {
+                template
+                    .labels
+                    .insert("moi.sandbox/kind".into(), kind.into());
+            }
+            let pod = sandbox_template_to_k8s(
+                &template,
+                false,
+                &std::collections::HashMap::new(),
+                true,
+                &params,
+            );
+            let agent = &pod["spec"]["containers"][0];
+            assert_eq!(agent["securityContext"]["runAsUser"], 1000, "{kind:?}");
+            assert_eq!(
+                rendered_env(agent, openshell_core::sandbox_env::SUPERVISOR_TOPOLOGY),
+                Some("sidecar")
+            );
+        }
+    }
+
+    #[test]
+    fn sidecar_isolated_terminal_follows_runner_releases() {
+        let params = SandboxPodParams {
+            topology: SupervisorTopology::Sidecar,
+            default_image: "registry.example:5000/platform/runner:v2",
+            isolated_terminal_enabled: true,
+            ..SandboxPodParams::default()
+        };
+        let render = |image: &str, params: &SandboxPodParams<'_>| {
+            sandbox_template_to_k8s(
+                &SandboxTemplate {
+                    image: image.to_owned(),
+                    ..runner_template()
+                },
+                false,
+                &std::collections::HashMap::new(),
+                true,
+                params,
+            )
+        };
+        for image in [
+            "registry.example:5000/platform/runner:v1",
+            "registry.example:5000/platform/runner:v2",
+            "registry.example:5000/platform/runner:v2@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "registry.example:5000/platform/runner@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        ] {
+            let active = SandboxPodParams {
+                default_image: image,
+                ..params.clone()
+            };
+            let pod = render(image, &active);
+            let agent = &pod["spec"]["containers"][0];
+            assert_eq!(agent["securityContext"]["runAsUser"], 0, "{image}");
+            assert_eq!(agent["image"], image);
+            assert_eq!(agent["imagePullPolicy"], "Always");
+            let init = pod["spec"]["initContainers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|container| container["name"] == WORKSPACE_INIT_CONTAINER_NAME)
+                .unwrap();
+            assert_eq!(init["imagePullPolicy"], "Always");
+            let disabled = render(
+                image,
+                &SandboxPodParams {
+                    isolated_terminal_enabled: false,
+                    ..active.clone()
+                },
+            );
+            assert_eq!(
+                disabled["spec"]["containers"][0]["securityContext"]["runAsUser"],
+                1000
+            );
+        }
+        for image in [
+            "registry.example:5000/platform/runner:v1",
+            "registry.example:5000/platform/runner:unreleased",
+            "registry.example:5000/platform/runner@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "other.example:5000/platform/runner:v1",
+            "registry.example:5001/platform/runner:v1",
+            "registry.example:5000/platform/runner-extra:v2",
+            "registry.example:5000/platform/runner/sub:v2",
+            "registry.example:5000/platform/runner:latest",
+            "registry.example:5000/platform/runner",
+            "registry.example:5000/platform/runner@sha256:abc",
+            "registry.example:5000/platform/runner:v1@sha256:abc",
+        ] {
+            let pod = render(image, &params);
+            assert_eq!(
+                pod["spec"]["containers"][0]["securityContext"]["runAsUser"], 1000,
+                "{image}"
+            );
+        }
+    }
+
+    #[test]
+    fn sidecar_isolated_terminal_status_tracks_the_stored_template_on_resume() {
+        let env = std::collections::HashMap::from([(
+            "ASTRA_EDGE_ID".to_owned(),
+            "runner-example".to_owned(),
+        )]);
+        for (enabled, expected) in [(true, "True"), (false, "False")] {
+            let pod = sandbox_template_to_k8s(
+                &runner_template(),
+                false,
+                &env,
+                true,
+                &SandboxPodParams {
+                    default_image: "registry.example/platform/runner:v1",
+                    topology: SupervisorTopology::Sidecar,
+                    isolated_terminal_enabled: enabled,
+                    ..SandboxPodParams::default()
+                },
+            );
+            let mut sandbox: DynamicObject = serde_json::from_value(serde_json::json!({
+                "apiVersion": "agents.x-k8s.io/v1beta1",
+                "kind": "Sandbox",
+                "metadata": {"resourceVersion": "10"},
+                "spec": {"operatingMode": "Suspended", "podTemplate": pod},
+                "status": {"conditions": [{"type": "IsolatedTerminalConfigured", "status": if enabled { "False" } else { "True" }}]}
+            })).unwrap();
+            let patch =
+                startup_credential_patch(&sandbox, SANDBOX_VERSION_V1BETA1, "test-secret", 2)
+                    .unwrap()
+                    .unwrap();
+            sandbox.data["spec"]["podTemplate"]["spec"]["containers"] =
+                patch["spec"]["podTemplate"]["spec"]["containers"].clone();
+            sandbox.data["spec"]["operatingMode"] = serde_json::json!("Running");
+            assert_eq!(
+                sandbox.data["spec"]["podTemplate"]["spec"]["containers"][0]["image"],
+                "registry.example/platform/runner:v1"
+            );
+            let status = status_from_object(&sandbox).unwrap();
+            let condition = status
+                .conditions
+                .iter()
+                .find(|c| c.r#type == "IsolatedTerminalConfigured")
+                .unwrap();
+            assert_eq!(condition.status, expected);
+        }
+    }
+
     #[test]
     fn sidecar_isolated_terminal_uses_only_the_approved_agent_rootfs() {
         let image = "registry.example/runner@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         let params = SandboxPodParams {
             topology: SupervisorTopology::Sidecar,
-            isolated_terminal_image: image,
+            isolated_terminal_enabled: true,
             default_image: image,
             client_tls_secret_name: "fixture-client-tls",
             sandbox_uid: 1000,
@@ -7343,7 +7543,7 @@ mod tests {
         let render = |template: &SandboxTemplate, params: &SandboxPodParams<'_>| {
             sandbox_template_to_k8s(template, false, &user_env, true, params)
         };
-        let manifest = render(&SandboxTemplate::default(), &params);
+        let manifest = render(&runner_template(), &params);
         let agent = &manifest["spec"]["containers"][0];
         let network = &manifest["spec"]["containers"][1];
         let agent_mounts = agent["volumeMounts"].as_array().unwrap();
@@ -7423,7 +7623,7 @@ mod tests {
         let unapproved = render(
             &SandboxTemplate {
                 image: "registry.example/runner:latest".into(),
-                ..Default::default()
+                ..runner_template()
             },
             &params,
         );
@@ -7432,7 +7632,7 @@ mod tests {
             1000
         );
         let relaxed = render(
-            &SandboxTemplate::default(),
+            &runner_template(),
             &SandboxPodParams {
                 process_binary_aware_network_policy: false,
                 ..params.clone()
@@ -7451,14 +7651,15 @@ mod tests {
         let image = "registry.example/runner@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         let params = SandboxPodParams {
             topology: SupervisorTopology::Sidecar,
-            isolated_terminal_image: image,
+            isolated_terminal_enabled: true,
+            default_image: image,
             ..SandboxPodParams::default()
         };
         let render = |annotations: &serde_json::Value| {
             let template = SandboxTemplate {
                 image: image.to_owned(),
                 platform_config: Some(json_struct(serde_json::json!({"annotations": annotations}))),
-                ..Default::default()
+                ..runner_template()
             };
             sandbox_template_to_k8s(&template, false, &HashMap::new(), true, &params)
         };
